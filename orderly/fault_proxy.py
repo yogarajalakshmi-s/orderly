@@ -21,8 +21,10 @@ body. The caller sees a transport error (httpx.RemoteProtocolError) at once, nev
 HTTP response it could mistake for an answer.
 
 `times` limits how many writes are faulted before the proxy reverts to pass
-(omit it to fault every write). Config also comes from env vars at startup:
-ORDERLY_UPSTREAM_URL, ORDERLY_FAULT_MODE, ORDERLY_FAULT_DELAY_S, ORDERLY_FAULT_TIMES.
+(omit it to fault every write). `strip_identifiers` makes the proxy drop the
+`identifier` of every resource written, like an EMR that ignores custom identifiers. Config also comes from env vars at startup:
+ORDERLY_UPSTREAM_URL, ORDERLY_FAULT_MODE, ORDERLY_FAULT_DELAY_S, ORDERLY_FAULT_TIMES,
+ORDERLY_STRIP_IDENTIFIERS.
 """
 
 from __future__ import annotations
@@ -61,6 +63,11 @@ class FaultConfig(BaseModel):
     mode: FaultMode = FaultMode.PASS
     delay_s: float = Field(default=5.0, ge=0, description="slow_commit: seconds before forwarding")
     times: int | None = Field(default=None, ge=1, description="writes to fault, then revert to pass")
+    strip_identifiers: bool = Field(
+        default=False,
+        description="drop `identifier` from every resource written, like an EMR that ignores "
+        "custom identifiers. Independent of mode and `times`: stays on until reconfigured.",
+    )
 
     @classmethod
     def from_env(cls) -> FaultConfig:
@@ -69,6 +76,7 @@ class FaultConfig(BaseModel):
             mode=FaultMode(os.environ.get("ORDERLY_FAULT_MODE", "pass")),
             delay_s=float(os.environ.get("ORDERLY_FAULT_DELAY_S", "5")),
             times=int(times) if times else None,
+            strip_identifiers=os.environ.get("ORDERLY_STRIP_IDENTIFIERS", "") in {"1", "true", "yes"},
         )
 
 
@@ -79,6 +87,8 @@ class FaultState(BaseModel):
     delay_s: float
     remaining: int | None
     faulted_writes: int
+    strip_identifiers: bool
+    pending_forwards: int  # slow_commit writes not yet completed in HAPI
 
 
 class DropConnection(Exception):
@@ -108,6 +118,18 @@ def _operation_outcome(status: int, text: str) -> Response:
     return Response(json.dumps(body), status_code=status, media_type="application/fhir+json")
 
 
+def _strip_identifiers(body: bytes) -> bytes:
+    """Remove the top-level `identifier` of a JSON resource; anything else passes untouched."""
+    try:
+        resource = json.loads(body)
+    except ValueError:
+        return body
+    if isinstance(resource, dict) and "identifier" in resource:
+        del resource["identifier"]
+        return json.dumps(resource).encode()
+    return body
+
+
 class _Proxy:
     def __init__(self, upstream: str, config: FaultConfig, http: httpx.AsyncClient | None) -> None:
         self.upstream = upstream.rstrip("/")
@@ -126,6 +148,8 @@ class _Proxy:
         return FaultState(
             mode=self.config.mode, delay_s=self.config.delay_s,
             remaining=self.remaining, faulted_writes=self.faulted_writes,
+            strip_identifiers=self.config.strip_identifiers,
+            pending_forwards=len(self._background),
         )
 
     def configure(self, config: FaultConfig) -> None:
@@ -141,7 +165,10 @@ class _Proxy:
         if self.remaining is not None:
             self.remaining -= 1
             if self.remaining == 0:
-                self.configure(FaultConfig(mode=FaultMode.PASS, delay_s=self.config.delay_s))
+                self.configure(FaultConfig(
+                    mode=FaultMode.PASS, delay_s=self.config.delay_s,
+                    strip_identifiers=self.config.strip_identifiers,
+                ))
         return mode
 
     async def _forward(self, method: str, path: str, query: bytes, headers: dict[str, str], body: bytes) -> httpx.Response:
@@ -166,6 +193,8 @@ class _Proxy:
 
     async def handle(self, request: Request, path: str) -> Response:
         body = await request.body()
+        if self.config.strip_identifiers and request.method in WRITE_METHODS:
+            body = _strip_identifiers(body)
         headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_HEADERS}
         args = (request.method, path, request.url.query.encode(), headers, body)
         mode = self._take_fault(request.method)

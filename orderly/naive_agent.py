@@ -8,7 +8,6 @@ to fix, so it is deliberate here: do not make this agent smarter.
 
 from __future__ import annotations
 
-import time
 import uuid
 from collections.abc import Callable
 from datetime import datetime
@@ -22,12 +21,14 @@ from orderly.demo_env import (
     EnvironmentNotReady,
     configure_proxy,
     count_demo_patient,
-    reset_demo_patient,
+    wait_for_proxy_idle,
 )
 from orderly.fault_proxy import FaultConfig, FaultMode
 from orderly.fhir_client import DEFAULT_BASE_URL, FhirClient, FhirError
 from orderly.models import NotificationRequest, OrderRequest, utc_now
+from orderly.progress import RunProgress
 from orderly.results import ScenarioResult, TimelineEntry
+from orderly.scenario_setup import SCENARIO_KEYS, prepare_scenario
 
 T = TypeVar("T")
 MAX_ATTEMPTS = 3
@@ -91,25 +92,7 @@ def _short(exc: Exception) -> str:
 
 # ---- scenarios -----------------------------------------------------------------
 
-NAIVE_SCENARIOS = ["pass", "drop_after_commit", "slow_commit", "fail_before_commit", "lookalike", "crash_recovery"]
-
-
-def fault_for(scenario: str, slow_delay_s: float) -> FaultConfig:
-    """The proxy fault for each scenario. Only the first write is faulted (times=1), so a
-    retry gets through, as it would once a real network blip passes."""
-    match scenario:
-        case "drop_after_commit" | "lookalike":
-            # look-alike: the naive agent never searches, so the closest naive version is
-            # the main scenario with Sarah's 7-day-old MRI order present.
-            return FaultConfig(mode=FaultMode.DROP_AFTER_COMMIT, times=1)
-        case "slow_commit":
-            return FaultConfig(mode=FaultMode.SLOW_COMMIT, delay_s=slow_delay_s, times=1)
-        case "fail_before_commit":
-            return FaultConfig(mode=FaultMode.FAIL_BEFORE_COMMIT, times=1)
-        case "pass" | "crash_recovery":
-            # crash recovery: no network fault; the agent process itself dies (see below).
-            return FaultConfig(mode=FaultMode.PASS)
-    raise ValueError(f"unknown scenario {scenario!r}; expected one of {NAIVE_SCENARIOS}")
+NAIVE_SCENARIOS = SCENARIO_KEYS  # kept for older imports
 
 
 def run_naive_scenario(
@@ -118,21 +101,18 @@ def run_naive_scenario(
     proxy_url: str = DEFAULT_PROXY_URL,
     hapi_url: str = DEFAULT_BASE_URL,
     slow_delay_s: float = 3.0,
+    progress: RunProgress | None = None,
 ) -> ScenarioResult:
     """Reset Sarah's record, set the scenario's fault, run the naive agent through the
     proxy, then count what HAPI really holds."""
-    fault = fault_for(scenario, slow_delay_s)
     timeline: list[TimelineEntry] = []
 
     with FhirClient(hapi_url) as hapi:
-        report = reset_demo_patient(hapi)
-        configure_proxy(proxy_url, fault)
-        timeline.append(TimelineEntry(state="RESET", at=utc_now(), evidence={
-            "removed_orders": report.deleted_orders,
-            "removed_notifications": report.deleted_notifications,
-            "kept": f"ServiceRequest/{report.lookalike_id} (look-alike)",
-            "fault": fault.mode.value + (" (first write only)" if fault.times else ""),
-        }))
+        prepared = prepare_scenario(scenario, hapi, proxy_url, slow_delay_s)
+        report, fault = prepared.reset, prepared.fault
+        timeline.append(prepared.timeline_entry())
+        if progress:
+            progress.add(timeline[0])
 
         agents: list[NaiveAgent] = []
         try:
@@ -162,7 +142,7 @@ def run_naive_scenario(
 
         if fault.mode is FaultMode.SLOW_COMMIT:
             # The delayed write is still in flight: count only after it has landed.
-            time.sleep(slow_delay_s + 1.0)
+            wait_for_proxy_idle(proxy_url)
 
         counts = count_demo_patient(hapi, report.patient_id)
         timeline.append(TimelineEntry(state="COUNTED_IN_EMR", at=utc_now(), evidence={

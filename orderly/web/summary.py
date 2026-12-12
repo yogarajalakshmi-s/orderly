@@ -1,17 +1,18 @@
 """Builds the Overview (headline, stat cards, chart) from stored scenario results.
 
-Nothing here invents numbers: a figure that needs a part of Orderly that isn't built yet
-is reported as pending, and the UI shows an empty state for it.
+Nothing here invents numbers: a figure with nothing to count yet is reported as pending,
+and the UI shows an empty state for it. The three Orderly cards count the ledger, over
+the latest Orderly run of each scenario (so repeated clicks don't inflate them).
 """
 
 from __future__ import annotations
 
 from pydantic import BaseModel
 
+from orderly.ledger import LedgerStats
 from orderly.results import ScenarioResult
 from orderly.scenarios import SCENARIOS, Agent, Runner, Scenario
 
-LEDGER_PHASE = 4  # the action ledger is what the three ledger-based cards count
 REVIEW_PHASE = 5
 
 
@@ -27,6 +28,7 @@ class ChartRow(BaseModel):
     label: str
     naive: int | None
     orderly: int | None
+    orderly_outcome: str | None = None  # "needs_human": the bar is labelled "· sent to a person"
     note: str | None  # e.g. "not built yet (phase 5)" when a side has no result
 
 
@@ -54,6 +56,18 @@ def _headline(naive: ScenarioResult | None, orderly: ScenarioResult | None) -> s
     return "Nothing to compare yet: no scenario has been run."
 
 
+def _ledger_cards(stats: LedgerStats | None) -> list[StatCard]:
+    specs = [
+        ("Uncertain outcomes resolved", "uncertain_resolved", "Checked in the EMR, not guessed"),
+        ("Sent to a person", "needs_human", "Too close to call, so a human decides"),
+        ("Notifications held back", "notifications_held", "Not sent until the order was verified"),
+    ]
+    if stats is None:
+        return [StatCard(label=label, value="—", pending=True, caption="Appears once Orderly has run a scenario")
+                for label, _, _ in specs]
+    return [StatCard(label=label, value=str(getattr(stats, field)), caption=caption) for label, field, caption in specs]
+
+
 def _pending_note(scenario: Scenario, agent: Agent, runners: dict[tuple[str, Agent], Runner]) -> str:
     if (scenario.key, agent) in runners:
         return "not run yet"
@@ -63,7 +77,10 @@ def _pending_note(scenario: Scenario, agent: Agent, runners: dict[tuple[str, Age
 def build_summary(
     latest: dict[tuple[str, str], ScenarioResult],
     runners: dict[tuple[str, Agent], Runner],
+    ledger_stats: LedgerStats | None = None,
 ) -> Summary:
+    """`ledger_stats` covers the latest Orderly run of each scenario; None if Orderly
+    hasn't run (or the ledger isn't available)."""
     def get(s: Scenario, a: Agent) -> ScenarioResult | None:
         return latest.get((s.key, a.value))
 
@@ -78,7 +95,7 @@ def build_summary(
     source = "Source: local HAPI FHIR R4, synthetic patients"
     if featured:
         headline = _headline(get(featured, Agent.NAIVE), get(featured, Agent.ORDERLY))
-        source += f", scenario {featured.label}"
+        source += f", scenario “{featured.label}”"
     else:
         headline = _headline(None, None)
 
@@ -96,12 +113,7 @@ def build_summary(
             else "Appears once both agents have run a scenario",
             pending=not paired,
         ),
-        StatCard(label="Uncertain outcomes resolved", value="—", pending=True,
-                 caption=f"Checked in the EMR, not guessed · ledger arrives in phase {LEDGER_PHASE}"),
-        StatCard(label="Sent to a person", value="—", pending=True,
-                 caption=f"Too close to call, so a human decides · arrives in phase {REVIEW_PHASE}"),
-        StatCard(label="Notifications held back", value="—", pending=True,
-                 caption=f"Not sent until the order was verified · arrives in phase {LEDGER_PHASE}"),
+        *_ledger_cards(ledger_stats),
     ]
 
     chart: list[ChartRow] = []
@@ -120,6 +132,7 @@ def build_summary(
             scenario=s.key, label=s.label,
             naive=n.orders_created if n else None,
             orderly=o.orders_created if o else None,
+            orderly_outcome=o.outcome if o else None,
             note=note,
         ))
 

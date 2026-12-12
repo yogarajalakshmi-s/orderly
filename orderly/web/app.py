@@ -5,6 +5,10 @@
 
 from __future__ import annotations
 
+import inspect
+import threading
+import uuid
+from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -18,9 +22,12 @@ from pydantic import BaseModel
 
 from orderly.demo_env import EnvironmentNotReady, reset_demo_patient
 from orderly.fhir_client import DEFAULT_BASE_URL, FhirClient
-from orderly.results import DEFAULT_DB_PATH, ResultStore, ScenarioResult
+from orderly.progress import RunProgress
+from orderly.reconcile import CheckPolicy
+from orderly.results import DEFAULT_DB_PATH, ResultStore, ScenarioResult, TimelineEntry
 from orderly.scenarios import AGENT_LABELS, RUNNERS, SCENARIOS, SCENARIOS_BY_KEY, Agent, Runner
-from orderly.web.summary import LEDGER_PHASE, REVIEW_PHASE, Summary, build_summary
+from orderly.ledger import Action, ActionType, Ledger
+from orderly.web.summary import REVIEW_PHASE, Summary, build_summary
 
 HERE = Path(__file__).parent
 
@@ -31,6 +38,51 @@ TABS = [("overview", "Overview", "/"), ("run", "Run demo", "/run"),
 class RunRequest(BaseModel):
     scenario: str
     agent: Agent
+    checks: CheckPolicy | None = None  # Orderly's verification checks; default from env
+
+
+class RunStatus(BaseModel):
+    """GET /api/run/{run_id}: a run's progress, polled by the Run demo page."""
+
+    run_id: str
+    scenario: str
+    agent: Agent
+    status: str  # "running", "done" or "error"
+    timeline: list[TimelineEntry]
+    waiting: str | None = None  # e.g. "Waiting 2s before check 3 of 4…"
+    result: ScenarioResult | None = None
+    error: str | None = None
+
+
+class _Job:
+    def __init__(self, run_id: str, req: RunRequest) -> None:
+        self.run_id, self.req = run_id, req
+        self.progress = RunProgress()
+        self.result: ScenarioResult | None = None
+        self.error: str | None = None
+        self.done = threading.Event()
+
+    def status(self) -> RunStatus:
+        finished = self.done.is_set()
+        return RunStatus(
+            run_id=self.run_id, scenario=self.req.scenario, agent=self.req.agent,
+            status="error" if self.error else "done" if finished else "running",
+            timeline=self.result.timeline if self.result else self.progress.timeline(),
+            waiting=None if finished else self.progress.waiting(),
+            result=self.result, error=self.error,
+        )
+
+
+def _call_runner(runner: Runner, policy: CheckPolicy | None, progress: RunProgress | None) -> ScenarioResult:
+    """Pass `policy` and `progress` only to runners that take them (the naive agent has
+    no checks; test fakes take nothing)."""
+    params = inspect.signature(runner).parameters
+    kwargs: dict[str, Any] = {}
+    if policy is not None and "policy" in params:
+        kwargs["policy"] = policy
+    if progress is not None and "progress" in params:
+        kwargs["progress"] = progress
+    return runner(**kwargs)
 
 
 class ReviewDecision(StrEnum):
@@ -48,6 +100,25 @@ class ResetResult(BaseModel):
     message: str
 
 
+ACTION_LABELS = {ActionType.CREATE_ORDER: "Place MRI order", ActionType.NOTIFY_PATIENT: "Notify patient"}
+
+
+class ActionRow(BaseModel):
+    time: datetime
+    workflow: str
+    action: str
+    state: str
+    attempts: int
+    fhir_id: str | None
+
+
+def _fhir_ref(action: Action) -> str | None:
+    if not action.external_id:
+        return None
+    kind = "ServiceRequest" if action.action_type is ActionType.CREATE_ORDER else "Communication"
+    return f"{kind}/{action.external_id}"
+
+
 class PendingList(BaseModel):
     """A list a later build phase fills. Same shape now and after."""
 
@@ -60,8 +131,10 @@ def create_app(
     store: ResultStore | None = None,
     runners: dict[tuple[str, Agent], Runner] | None = None,
     fhir_base_url: str = DEFAULT_BASE_URL,
+    ledger: Ledger | None = None,
 ) -> FastAPI:
     store = store or ResultStore(DEFAULT_DB_PATH)
+    ledger = ledger or Ledger(DEFAULT_DB_PATH)
     runners = RUNNERS if runners is None else runners
     templates = Jinja2Templates(directory=HERE / "templates")
 
@@ -69,7 +142,10 @@ def create_app(
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
 
     def summary() -> Summary:
-        return build_summary(store.latest(), runners)
+        latest = store.latest()
+        orderly_runs = [r.workflow_id for (_, agent), r in latest.items() if agent == Agent.ORDERLY and r.workflow_id]
+        stats = ledger.stats(orderly_runs) if orderly_runs else None
+        return build_summary(latest, runners, stats)
 
     def page(request: Request, name: str, active: str, **ctx: Any) -> HTMLResponse:
         return templates.TemplateResponse(request, name, {"tabs": TABS, "active": active, **ctx})
@@ -80,7 +156,7 @@ def create_app(
     def overview(request: Request) -> HTMLResponse:
         s = summary()
         return page(request, "overview.html", "overview", s=s,
-                    chart_data=[row.model_dump(mode="json") for row in s.chart])
+                    chart_data=[row.model_dump(mode="json", exclude={"note"}) for row in s.chart])
 
     @app.get("/run", response_class=HTMLResponse)
     def run_page(request: Request) -> HTMLResponse:
@@ -92,6 +168,7 @@ def create_app(
             for sc in SCENARIOS
         }
         return page(request, "run.html", "run", scenarios=SCENARIOS, availability=availability,
+                    default_checks=CheckPolicy.from_env().model_dump(),
                     scenarios_data=[sc.model_dump() for sc in SCENARIOS],
                     runs=[r.model_dump(mode="json") for r in summary().runs])
 
@@ -109,8 +186,10 @@ def create_app(
     def get_summary() -> Summary:
         return summary()
 
-    @app.post("/api/run")
-    def run(req: RunRequest) -> ScenarioResult:
+    jobs: dict[str, _Job] = {}
+    jobs_lock = threading.Lock()
+
+    def runner_for(req: RunRequest) -> Runner:
         scenario = SCENARIOS_BY_KEY.get(req.scenario)
         if scenario is None:
             raise HTTPException(404, f"Unknown scenario {req.scenario!r}")
@@ -118,15 +197,52 @@ def create_app(
         if runner is None:
             raise HTTPException(
                 409,
-                f"{AGENT_LABELS[req.agent]} can't run {scenario.label} yet: "
+                f"{AGENT_LABELS[req.agent]} can't run “{scenario.label}” yet: "
                 f"it arrives in build phase {scenario.phase_for(req.agent)}.",
             )
+        return runner
+
+    @app.post("/api/run")
+    def run(req: RunRequest) -> ScenarioResult:
+        """Run and wait for the result (scripts and tests)."""
+        runner = runner_for(req)
         try:
-            result = runner()
+            result = _call_runner(runner, req.checks, None)
         except EnvironmentNotReady as exc:
             raise HTTPException(503, str(exc)) from exc
         store.record(result)
         return result
+
+    @app.post("/api/run/start")
+    def start_run(req: RunRequest) -> RunStatus:
+        """Start a run in the background; poll GET /api/run/{run_id} to watch it."""
+        runner = runner_for(req)
+        job = _Job(str(uuid.uuid4()), req)
+
+        def work() -> None:
+            try:
+                job.result = _call_runner(runner, req.checks, job.progress)
+                store.record(job.result)
+            except EnvironmentNotReady as exc:
+                job.error = str(exc)
+            except Exception as exc:  # shown on the page instead of vanishing in a thread
+                job.error = f"The run failed: {type(exc).__name__}: {exc}"
+            finally:
+                job.done.set()
+
+        with jobs_lock:
+            jobs[job.run_id] = job
+            for old in list(jobs)[:-50]:  # keep the last 50
+                jobs.pop(old)
+        threading.Thread(target=work, daemon=True, name=f"run-{job.run_id[:8]}").start()
+        return job.status()
+
+    @app.get("/api/run/{run_id}")
+    def run_status(run_id: str) -> RunStatus:
+        job = jobs.get(run_id)
+        if job is None:
+            raise HTTPException(404, "Unknown run")
+        return job.status()
 
     @app.post("/api/reset")
     def reset() -> ResetResult:
@@ -135,6 +251,7 @@ def create_app(
         try:
             with FhirClient(fhir_base_url) as fhir:
                 report = reset_demo_patient(fhir)
+            ledger.abandon_unfinished("reset: the patient's record was cleared")
         except EnvironmentNotReady as exc:
             raise HTTPException(503, str(exc)) from exc
         except httpx.HTTPError as exc:
@@ -146,7 +263,14 @@ def create_app(
 
     @app.get("/api/actions")
     def get_actions() -> PendingList:
-        return PendingList(available=False, phase=LEDGER_PHASE, items=[])
+        rows = [
+            ActionRow(
+                time=a.updated_at, workflow=a.workflow_id[:8], action=ACTION_LABELS[a.action_type],
+                state=a.state.value, attempts=a.attempts, fhir_id=_fhir_ref(a),
+            ).model_dump(mode="json")
+            for a in ledger.actions(limit=200)
+        ]
+        return PendingList(available=True, phase=4, items=rows)
 
     @app.get("/api/review")
     def get_review() -> PendingList:

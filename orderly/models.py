@@ -109,6 +109,7 @@ class NotificationRequest(BaseModel):
     service_request_id: str
     text: str = "Your MRI of the left knee has been ordered. We will contact you to schedule it."
     sent: datetime = Field(default_factory=utc_now)
+    identifiers: list[Identifier] = Field(default_factory=list)
 
     def to_fhir(self) -> dict[str, Any]:
         patient = {"reference": f"Patient/{self.patient_id}"}
@@ -120,6 +121,7 @@ class NotificationRequest(BaseModel):
             "about": [{"reference": f"ServiceRequest/{self.service_request_id}"}],
             "sent": self.sent.isoformat(),
             "payload": [{"contentString": self.text}],
+            **({"identifier": [i.model_dump() for i in self.identifiers]} if self.identifiers else {}),
         }
 
 
@@ -127,6 +129,7 @@ class CommunicationRecord(BaseModel):
     id: str
     patient_id: str | None
     about: list[str]  # references, e.g. "ServiceRequest/123"
+    identifiers: list[Identifier] = Field(default_factory=list)
     raw: dict[str, Any] = Field(repr=False)
 
     @classmethod
@@ -136,5 +139,6 @@ class CommunicationRecord(BaseModel):
             id=resource["id"],
             patient_id=subject.split("/", 1)[1] if subject.startswith("Patient/") else None,
             about=[a["reference"] for a in resource.get("about", []) if "reference" in a],
+            identifiers=[Identifier(**i) for i in resource.get("identifier", []) if "value" in i],
             raw=resource,
         )

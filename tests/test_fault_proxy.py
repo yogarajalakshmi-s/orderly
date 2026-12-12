@@ -172,3 +172,39 @@ def test_config_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ORDERLY_FAULT_DELAY_S", "3.5")
     monkeypatch.setenv("ORDERLY_FAULT_TIMES", "2")
     assert FaultConfig.from_env() == FaultConfig(mode=FaultMode.SLOW_COMMIT, delay_s=3.5, times=2)
+
+
+def test_strip_identifiers_drops_them_on_write_and_outlives_times(
+    client: FhirClient, via_proxy: FhirClient, set_fault, proxy_url: str, patient_id: str
+) -> None:
+    set_fault(FaultMode.FAIL_BEFORE_COMMIT, times=1, strip_identifiers=True)
+    first, _ = _order(patient_id)
+    with pytest.raises(FhirError):
+        via_proxy.create_service_request(first)  # uses up `times`
+
+    state = httpx.get(f"{proxy_url}/_faults").json()
+    assert (state["mode"], state["strip_identifiers"]) == ("pass", True)
+
+    second, action_id = _order(patient_id)
+    created = via_proxy.create_service_request(second)
+    assert created.identifiers == []  # the EMR never saw the identifier
+    assert _in_hapi(client, action_id) == []
+    assert client.get_service_request(created.id).identifiers == []
+
+
+
+def test_pending_forwards_counts_delayed_writes_until_they_land(
+    client: FhirClient, via_proxy: FhirClient, set_fault, proxy_url: str, patient_id: str
+) -> None:
+    from orderly.demo_env import wait_for_proxy_idle
+
+    set_fault(FaultMode.SLOW_COMMIT, delay_s=1.0, times=1)
+    order, action_id = _order(patient_id)
+    with pytest.raises(httpx.TransportError):
+        via_proxy.create_service_request(order)
+    assert httpx.get(f"{proxy_url}/_faults").json()["pending_forwards"] == 1
+
+    wait_for_proxy_idle(proxy_url)
+
+    assert httpx.get(f"{proxy_url}/_faults").json()["pending_forwards"] == 0
+    assert len(_in_hapi(client, action_id)) == 1  # landed by the time "idle" returned

@@ -122,9 +122,8 @@ def test_missing_proxy_is_reported_clearly(client: FhirClient) -> None:
         run_naive_scenario("pass", proxy_url="http://127.0.0.1:9")
 
 
-def test_naive_runner_is_registered_for_all_five_scenarios() -> None:
-    assert all((s.key, Agent.NAIVE) in RUNNERS for s in SCENARIOS)
-    assert not any(agent is Agent.ORDERLY for _, agent in RUNNERS)  # phase 4 isn't started
+def test_both_agents_are_registered_for_all_five_scenarios() -> None:
+    assert all((s.key, a) in RUNNERS for s in SCENARIOS for a in Agent)
 
 
 # ---- demo script -------------------------------------------------------------------

@@ -8,12 +8,12 @@
 <section class="card table-card">
   <table class="table">
     <thead>
-      <tr><th>Time</th><th>Workflow</th><th>Action</th><th>State</th><th>Attempts</th><th>FHIR id</th></tr>
+      <tr><th>Time (UTC)</th><th>Workflow</th><th>Action</th><th>State</th><th>Attempts</th><th>FHIR id</th></tr>
     </thead>
     <tbody>
       {% for row in data.items %}
       <tr>
-        <td>{{ row.time }}</td><td>{{ row.workflow }}</td><td>{{ row.action }}</td>
+        <td>{{ row.time[:19] | replace("T", " ") }}</td><td class="mono">{{ row.workflow }}</td><td>{{ row.action }}</td>
         <td><span class="pill pill-{{ row.state | lower }}">{{ row.state }}</span></td>
         <td>{{ row.attempts }}</td><td class="mono">{{ row.fhir_id or "—" }}</td>
       </tr>

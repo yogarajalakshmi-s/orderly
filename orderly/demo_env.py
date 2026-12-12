@@ -7,6 +7,7 @@ faulted and always see what the EMR really holds.
 from __future__ import annotations
 
 import os
+import time
 
 import httpx
 from pydantic import BaseModel
@@ -73,6 +74,22 @@ def count_demo_patient(hapi: FhirClient, patient_id: str) -> Counts:
     orders = hapi.search_service_requests(patient_id=patient_id, code=MRI_CODE)
     mri = [o for o in orders if o.identifier(codes.LEGACY_ORDER_SYSTEM) is None]
     return Counts(mri_orders=len(mri), notifications=len(hapi.search_communications(patient_id=patient_id)))
+
+
+def wait_for_proxy_idle(proxy_url: str, timeout_s: float = 60.0) -> None:
+    """Block until the proxy has no delayed (slow_commit) write still on its way to HAPI,
+    so a count taken afterwards sees everything that will ever land."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            pending = httpx.get(f"{proxy_url}/_faults", timeout=5.0).json()["pending_forwards"]
+        except httpx.HTTPError as exc:
+            raise EnvironmentNotReady(f"The fault proxy isn't reachable at {proxy_url}.") from exc
+        if pending == 0:
+            return
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"{pending} delayed write(s) still pending in the fault proxy after {timeout_s:.0f}s")
+        time.sleep(0.1)
 
 
 def configure_proxy(proxy_url: str, config: FaultConfig) -> None:

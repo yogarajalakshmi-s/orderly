@@ -57,6 +57,7 @@ a { color: inherit; }
   max-width: 900px;
   text-wrap: balance;
 }
+.subhead { color: var(--muted); font-size: 17px; line-height: 1.45; margin: 12px 0 0; max-width: 760px; }
 .source { color: var(--muted); font-size: 13px; margin: 12px 0 0; }
 
 /* ---- cards -------------------------------------------------------------------- */
@@ -127,6 +128,14 @@ select { min-width: 220px; padding-right: 32px; }
 .btn:disabled { background: #fff; border-color: var(--line); color: var(--faint); cursor: not-allowed; }
 .btn-quiet { margin-left: auto; }
 
+.checks { border-top: 1px solid var(--grid); margin-top: 18px; padding-top: 16px; }
+.checks-row { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; font-size: 14px; }
+.checks-row label { display: flex; align-items: center; gap: 8px; color: var(--text); }
+.checks-row input {
+  font: inherit; font-size: 14px; width: 64px; height: 34px; padding: 0 10px;
+  border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--text);
+}
+.checks-row .field-help { margin: 0; }
 .notice { font-size: 14px; margin: 12px 0 0; }
 .notice.error { color: #b42318; }
 
@@ -137,6 +146,7 @@ select { min-width: 220px; padding-right: 32px; }
 .result-number.naive { color: var(--naive); }
 .result-number.orderly { color: var(--orderly); }
 .result-meta { color: var(--muted); font-size: 13px; margin: 0 0 20px; }
+.result-flag { font-size: 14px; font-weight: 600; margin: -8px 0 20px; }
 .result .empty { padding: 40px 8px; }
 
 .timeline { list-style: none; margin: 0; padding: 0 0 0 18px; border-left: 1px solid var(--line); }
@@ -154,6 +164,10 @@ select { min-width: 220px; padding-right: 32px; }
 }
 .timeline-state { font-weight: 600; font-size: 14px; }
 .timeline-time { color: var(--muted); font-size: 12px; margin-left: 8px; }
+.timeline li.check .timeline-state { font-weight: 500; }
+.timeline li.check::before { width: 7px; height: 7px; left: -22px; top: 8px; background: var(--line); border-color: var(--line); }
+.timeline-waiting { color: var(--muted); font-size: 13px; font-style: italic; margin: 0 0 0 4px; }
+.result-number.running { color: var(--faint); }
 .timeline-evidence { color: var(--muted); font-size: 13px; margin-top: 2px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; }
 
 /* ---- tables ------------------------------------------------------------------- */

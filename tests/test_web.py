@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from orderly import codes
 from orderly.fhir_client import FhirClient
+from orderly.ledger import ActionState, ActionType, Ledger
 from orderly.models import Identifier, OrderRequest
 from orderly.results import ResultStore, ScenarioResult
 from orderly.scenarios import SCENARIOS, Agent
@@ -22,6 +23,11 @@ from orderly.seeding import seed
 @pytest.fixture
 def store(tmp_path: Path) -> ResultStore:
     return ResultStore(str(tmp_path / "results.db"))
+
+
+@pytest.fixture
+def ledger(tmp_path: Path) -> Ledger:
+    return Ledger(str(tmp_path / "results.db"))
 
 
 def _result(scenario: str, agent: Agent, orders: int) -> ScenarioResult:
@@ -37,7 +43,10 @@ def test_empty_summary_states_nothing_and_invents_nothing(store: ResultStore) ->
     assert s.source == "Source: local HAPI FHIR R4, synthetic patients"
     assert not s.has_results
     assert [c.value for c in s.cards] == ["—"] * 4 and all(c.pending for c in s.cards)
-    assert [r.label for r in s.chart] == ["drop_after_commit", "slow_commit", "fail_before_commit", "look-alike", "crash recovery"]
+    assert [r.label for r in s.chart] == [
+        "Saved, but the confirmation was lost", "Saved late", "Failed before saving",
+        "A similar order already exists", "The agent crashed mid-task",
+    ]
     assert all(r.naive is None and r.orderly is None for r in s.chart)
     notes = {r.scenario: r.note for r in s.chart}
     assert notes["drop_after_commit"] == "naive not built yet (phase 3) · Orderly not built yet (phase 4)"
@@ -55,7 +64,7 @@ def test_summary_with_both_agents(store: ResultStore) -> None:
 
     s = build_summary(store.latest(), runners={})
     assert s.headline == "The naive agent placed 2 MRI orders. Orderly placed exactly 1."
-    assert s.source.endswith(", scenario drop_after_commit")
+    assert s.source.endswith(", scenario “Saved, but the confirmation was lost”")
     dup = s.cards[0]
     assert (dup.value, dup.caption, dup.pending) == ("2", "Orders the naive agent would have doubled", False)
     row = s.chart[0]
@@ -85,7 +94,7 @@ def test_headline_falls_back_to_a_scenario_with_results(store: ResultStore) -> N
     store.record(_result("slow_commit", Agent.ORDERLY, 1))
     s = build_summary(store.latest(), runners={})
     assert s.headline == "Orderly placed 1 MRI order. The naive agent hasn't run yet."
-    assert s.source.endswith(", scenario slow_commit")
+    assert s.source.endswith(", scenario “Saved late”")
 
 
 def test_store_returns_the_latest_result_per_pair(store: ResultStore) -> None:
@@ -102,8 +111,8 @@ def test_store_returns_the_latest_result_per_pair(store: ResultStore) -> None:
 
 
 @pytest.fixture
-def web(store: ResultStore) -> TestClient:
-    return TestClient(create_app(store=store, runners={}))
+def web(store: ResultStore, ledger: Ledger) -> TestClient:
+    return TestClient(create_app(store=store, runners={}, ledger=ledger))
 
 
 @pytest.mark.parametrize("path,tab", [("/", "Overview"), ("/run", "Run demo"), ("/actions", "Actions"), ("/review", "Review")])
@@ -133,14 +142,14 @@ def test_overview_with_results_draws_the_chart(store: ResultStore, web: TestClie
 def test_run_is_refused_until_a_runner_exists(web: TestClient) -> None:
     resp = web.post("/api/run", json={"scenario": "drop_after_commit", "agent": "naive"})
     assert resp.status_code == 409
-    assert resp.json()["detail"] == "Naive agent can't run drop_after_commit yet: it arrives in build phase 3."
+    assert resp.json()["detail"] == "Naive agent can't run “Saved, but the confirmation was lost” yet: it arrives in build phase 3."
     assert web.post("/api/run", json={"scenario": "nope", "agent": "naive"}).status_code == 404
     assert web.post("/api/run", json={"scenario": "drop_after_commit", "agent": "nope"}).status_code == 422
 
 
-def test_run_with_a_registered_runner_stores_the_result(store: ResultStore) -> None:
+def test_run_with_a_registered_runner_stores_the_result(store: ResultStore, ledger: Ledger) -> None:
     runner = lambda: _result("drop_after_commit", Agent.ORDERLY, 1)  # noqa: E731
-    web = TestClient(create_app(store=store, runners={("drop_after_commit", Agent.ORDERLY): runner}))
+    web = TestClient(create_app(store=store, runners={("drop_after_commit", Agent.ORDERLY): runner}, ledger=ledger))
 
     resp = web.post("/api/run", json={"scenario": "drop_after_commit", "agent": "orderly"})
 
@@ -150,21 +159,32 @@ def test_run_with_a_registered_runner_stores_the_result(store: ResultStore) -> N
     assert '"ready": true' in web.get("/run").text
 
 
-def test_actions_and_review_are_empty_until_built(web: TestClient) -> None:
-    assert web.get("/api/actions").json() == {"available": False, "phase": 4, "items": []}
+def test_actions_come_from_the_ledger_and_review_waits_for_phase_5(web: TestClient, ledger: Ledger) -> None:
+    assert web.get("/api/actions").json() == {"available": True, "phase": 4, "items": []}
+    assert "Run a scenario with Orderly" in web.get("/actions").text
+
+    wf = ledger.create_workflow("order_and_notify", "123")
+    a = ledger.plan(wf.id, 0, ActionType.CREATE_ORDER, {"patient_id": "123"})
+    ledger.transition(a.id, ActionState.DISPATCHED, count_attempt=True)
+    ledger.transition(a.id, ActionState.SUCCEEDED, external_id="77")
+    rows = web.get("/api/actions").json()["items"]
+    assert [(r["action"], r["state"], r["attempts"], r["fhir_id"]) for r in rows] == [
+        ("Place MRI order", "SUCCEEDED", 1, "ServiceRequest/77")]
+    html = web.get("/actions").text
+    assert "pill-succeeded" in html and "ServiceRequest/77" in html
+
     assert web.get("/api/review").json() == {"available": False, "phase": 5, "items": []}
     assert web.post("/api/review/abc", json={"decision": "confirm_present"}).status_code == 409
-    assert "The action ledger arrives in build phase 4" in web.get("/actions").text
     assert "The review queue arrives in build phase 5" in web.get("/review").text
 
 
-def test_reset_cleans_sarahs_record_but_keeps_the_lookalike(client: FhirClient, store: ResultStore) -> None:
+def test_reset_cleans_sarahs_record_but_keeps_the_lookalike(client: FhirClient, store: ResultStore, ledger: Ledger) -> None:
     seeded = seed(client, lookalike=True)
     sarah = next(p for p in seeded.patients if p.mrn == "SYN-0001")
     stray = client.create_service_request(OrderRequest(
         patient_id=sarah.id, identifiers=[Identifier(system=codes.ACTION_ID_SYSTEM, value=str(uuid.uuid4()))],
     ))
-    web = TestClient(create_app(store=store, runners={}))
+    web = TestClient(create_app(store=store, runners={}, ledger=ledger))
 
     resp = web.post("/api/reset")
 

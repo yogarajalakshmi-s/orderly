@@ -214,8 +214,14 @@ class FhirClient:
         )
         return CommunicationRecord.from_fhir(self._check(resp))
 
-    def search_communications(self, *, patient_id: str) -> list[CommunicationRecord]:
-        params = [("_count", "100"), ("subject", f"Patient/{patient_id}")]
+    def search_communications(
+        self, *, patient_id: str | None = None, identifier: tuple[str, str] | None = None
+    ) -> list[CommunicationRecord]:
+        params = [("_count", "100")]
+        if patient_id:
+            params.append(("subject", f"Patient/{patient_id}"))
+        if identifier:
+            params.append(("identifier", f"{identifier[0]}|{identifier[1]}"))
         return [CommunicationRecord.from_fhir(r) for r in self._search("Communication", params)]
 
     def delete_communication(self, comm_id: str) -> None:

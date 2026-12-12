@@ -2,6 +2,7 @@
 {% block content %}
 <section class="hero">
   <h1 class="headline">{{ s.headline }}</h1>
+  <p class="subhead">We break the order system on purpose. The correct result is always exactly one order.</p>
   <p class="source">{{ s.source }}</p>
 </section>
 
@@ -32,8 +33,8 @@
   {% else %}
     <div class="empty">
       <p class="empty-title">No scenario has been run yet.</p>
-      <p class="empty-text">Each scenario gets a pair of bars once it runs. The naive agent arrives in
-        build phase 3 and Orderly in phase 4; then use <a href="/run">Run demo</a>.</p>
+      <p class="empty-text">Each scenario gets a pair of bars once it runs. Start one from
+        <a href="/run">Run demo</a>.</p>
     </div>
     <ul class="ghost-rows">
       {% for row in s.chart %}

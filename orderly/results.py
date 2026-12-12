@@ -34,6 +34,7 @@ class ScenarioResult(BaseModel):
     notifications_sent: int = Field(default=0, ge=0)
     ran_at: datetime = Field(default_factory=utc_now)
     workflow_id: str | None = None
+    outcome: str | None = Field(default=None, description='e.g. "needs_human" when a person must decide')
     timeline: list[TimelineEntry] = Field(default_factory=list)
 
 
