@@ -94,6 +94,17 @@ class CheckRecord(BaseModel):
     detail: dict[str, Any] | None
 
 
+class ReviewDecision(BaseModel):
+    """A person's answer to a NEEDS_HUMAN action."""
+
+    action_id: str
+    decision: str  # "confirm_present" (this is ours) or "confirm_absent" (not ours)
+    resolved_by: str
+    resolved_at: datetime
+    chosen_reference: str | None  # confirm_present: the order the person picked
+    new_correlation_id: str | None  # confirm_absent: the id of the order placed again
+
+
 class LedgerStats(BaseModel):
     """What the Overview cards count, over a set of workflows."""
 
@@ -111,6 +122,9 @@ _SCHEMA = [
         action_type TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL,
         external_id TEXT, evidence TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
         UNIQUE (workflow_id, step))""",
+    """CREATE TABLE IF NOT EXISTS review_decisions (
+        action_id TEXT PRIMARY KEY REFERENCES actions(id), decision TEXT NOT NULL, resolved_by TEXT NOT NULL,
+        resolved_at TEXT NOT NULL, chosen_reference TEXT, new_correlation_id TEXT)""",
     """CREATE TABLE IF NOT EXISTS verification_checks (
         seq INTEGER PRIMARY KEY AUTOINCREMENT, action_id TEXT NOT NULL REFERENCES actions(id),
         n INTEGER NOT NULL, total INTEGER NOT NULL, waited_s REAL NOT NULL, verdict TEXT NOT NULL,
@@ -169,12 +183,12 @@ class Ledger:
             db.execute("UPDATE workflows SET status = ?, updated_at = ? WHERE id = ?", (status, now().isoformat(), wf_id))
 
     def abandon_unfinished(self, reason: str) -> int:
-        """Close every RUNNING workflow, so resume-on-startup won't act on a record that
-        has been wiped. Returns how many were closed."""
+        """Close every RUNNING or BLOCKED workflow: the patient's record was wiped, so
+        neither resuming nor reviewing it makes sense any more. Returns how many."""
         with self._connect() as db:
             cur = db.execute(
-                "UPDATE workflows SET status = ?, updated_at = ? WHERE status = ?",
-                (WorkflowStatus.ABANDONED, now().isoformat(), WorkflowStatus.RUNNING),
+                "UPDATE workflows SET status = ?, updated_at = ? WHERE status IN (?, ?)",
+                (WorkflowStatus.ABANDONED, now().isoformat(), WorkflowStatus.RUNNING, WorkflowStatus.BLOCKED),
             )
         return cur.rowcount
 
@@ -261,6 +275,48 @@ class Ledger:
             rows = db.execute(sql + " ORDER BY e.seq", args).fetchall()
         return [ActionEvent(seq=r["seq"], action_id=r["action_id"], state=r["state"], at=r["at"], evidence=_load(r["evidence"])) for r in rows]
 
+    def replan(self, action_id: str, payload: dict[str, Any], evidence: dict[str, Any]) -> Action:
+        """Replace an action's payload and send it back to PLANNED (used by "Not ours")."""
+        with self._connect() as db:
+            db.execute("UPDATE actions SET payload = ? WHERE id = ?", (json.dumps(payload), action_id))
+        return self.transition(action_id, ActionState.PLANNED, evidence=evidence)
+
+    # ---- review --------------------------------------------------------------------------
+
+    def awaiting_review(self) -> list[Action]:
+        """NEEDS_HUMAN actions whose workflow is still waiting for a person, oldest first."""
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT a.* FROM actions a JOIN workflows w ON w.id = a.workflow_id "
+                "WHERE a.state = ? AND w.status = ? ORDER BY a.updated_at",
+                (ActionState.NEEDS_HUMAN, WorkflowStatus.BLOCKED),
+            ).fetchall()
+        return [_action(r) for r in rows]
+
+    def record_decision(self, action_id: str, decision: str, resolved_by: str, *,
+                        chosen_reference: str | None = None, new_correlation_id: str | None = None) -> ReviewDecision:
+        with self._connect() as db:
+            db.execute(
+                "INSERT INTO review_decisions (action_id, decision, resolved_by, resolved_at, chosen_reference, "
+                "new_correlation_id) VALUES (?, ?, ?, ?, ?, ?)",
+                (action_id, decision, resolved_by, now().isoformat(), chosen_reference, new_correlation_id),
+            )
+        return self.decisions([action_id])[action_id]
+
+    def decisions(self, action_ids: list[str] | None = None) -> dict[str, ReviewDecision]:
+        sql, args = "SELECT * FROM review_decisions", []
+        if action_ids is not None:
+            if not action_ids:
+                return {}
+            sql += f" WHERE action_id IN ({','.join('?' * len(action_ids))})"
+            args = list(action_ids)
+        with self._connect() as db:
+            rows = db.execute(sql, args).fetchall()
+        return {r["action_id"]: ReviewDecision(**dict(r)) for r in rows}
+
+    def reopen(self, workflow_id: str) -> None:
+        self.set_workflow_status(workflow_id, WorkflowStatus.RUNNING)
+
     # ---- verification checks ---------------------------------------------------------
 
     def record_check(self, action_id: str, n: int, total: int, waited_s: float, verdict: str, summary: str,
@@ -294,22 +350,40 @@ class Ledger:
         resolved = needs_human = held = 0
         for wf_id in workflow_ids:
             events = self.events(workflow_id=wf_id)
-            by_action: dict[str, list[ActionState]] = {}
+            by_action: dict[str, list[ActionEvent]] = {}
             for e in events:
-                by_action.setdefault(e.action_id, []).append(e.state)
+                by_action.setdefault(e.action_id, []).append(e)
             order_waited = False
             for action in self.actions(workflow_id=wf_id):
-                states = by_action.get(action.id, [])
-                if ActionState.OUTCOME_UNKNOWN in states and (
-                    ActionState.VERIFIED_PRESENT in states or ActionState.VERIFIED_ABSENT in states
-                ):
-                    resolved += 1
+                action_events = by_action.get(action.id, [])
+                states = [e.state for e in action_events]
+                resolved += _settled_by_checking(action_events)
                 if action.state is ActionState.NEEDS_HUMAN:
                     needs_human += 1
                 if action.action_type is ActionType.CREATE_ORDER and ActionState.OUTCOME_UNKNOWN in states:
                     order_waited = True
             held += order_waited
         return LedgerStats(uncertain_resolved=resolved, needs_human=needs_human, notifications_held=held)
+
+
+_VERIFIED = (ActionState.VERIFIED_PRESENT, ActionState.VERIFIED_ABSENT)
+
+
+def _settled_by_checking(events: list[ActionEvent]) -> bool:
+    """True if Orderly's own checks in the EMR took this action from OUTCOME_UNKNOWN to
+    VERIFIED_*. A person's decision doesn't count, and neither does anything after
+    the action was escalated or replanned (e.g. the read-back after "Not ours")."""
+    unknown = False
+    for e in events:
+        if e.state is ActionState.OUTCOME_UNKNOWN:
+            unknown = True
+        elif e.state in (ActionState.NEEDS_HUMAN, ActionState.PLANNED):
+            unknown = False
+        elif e.state in _VERIFIED and unknown:
+            if "decided_by" not in (e.evidence or {}):
+                return True
+            unknown = False
+    return False
 
 
 def _action(row: sqlite3.Row) -> Action:

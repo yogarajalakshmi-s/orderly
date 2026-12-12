@@ -8,7 +8,7 @@
 <section class="card table-card">
   <table class="table">
     <thead>
-      <tr><th>Time (UTC)</th><th>Workflow</th><th>Action</th><th>State</th><th>Attempts</th><th>FHIR id</th></tr>
+      <tr><th>Time (UTC)</th><th>Workflow</th><th>Action</th><th>State</th><th>Attempts</th><th>FHIR id</th><th>Decided by</th></tr>
     </thead>
     <tbody>
       {% for row in data.items %}
@@ -16,6 +16,7 @@
         <td>{{ row.time[:19] | replace("T", " ") }}</td><td class="mono">{{ row.workflow }}</td><td>{{ row.action }}</td>
         <td><span class="pill pill-{{ row.state | lower }}">{{ row.state }}</span></td>
         <td>{{ row.attempts }}</td><td class="mono">{{ row.fhir_id or "—" }}</td>
+        <td>{% if row.decided_by %}{{ row.decided_by }}<span class="cell-note">{{ row.decided_at[:19] | replace("T", " ") }} UTC</span>{% else %}—{% endif %}</td>
       </tr>
       {% endfor %}
     </tbody>

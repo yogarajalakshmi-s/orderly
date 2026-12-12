@@ -166,4 +166,24 @@ def test_lookalike_bar_says_sent_to_a_person(ledger_path: str) -> None:
     assert chart["drop_after_commit"]["orderly_outcome"] is None
     assert '"orderly_outcome": "needs_human"' in web.get("/").text
     js = (WEB / "static" / "app.js").read_text()
-    assert 'rows[j].orderly_outcome === "needs_human"' in js and "· sent to a person" in js
+    assert "needs_human: \" · sent to a person\"" in js
+
+
+def test_live_timeline_survives_an_action_planned_while_it_reads(tmp_path) -> None:
+    """Regression: an action planned between reading actions and events raised KeyError."""
+    from orderly.ledger import ActionType, Ledger
+    from orderly.orderly_runner import ledger_timeline
+
+    ledger = Ledger(str(tmp_path / "l.db"))
+    wf = ledger.create_workflow("mri_then_notify", "p1")
+    ledger.plan(wf.id, 0, ActionType.CREATE_ORDER, {})
+    real_events = ledger.events
+
+    def events_after_a_new_plan(**kw):
+        if not ledger.action_for_step(wf.id, 1):
+            ledger.plan(wf.id, 1, ActionType.NOTIFY_PATIENT, {})  # the engine, mid-read
+        return real_events(**kw)
+
+    ledger.events = events_after_a_new_plan
+    states = [e.state for e in ledger_timeline(ledger, wf.id)]
+    assert states == ["Order · PLANNED", "Notification · PLANNED"]

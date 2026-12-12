@@ -79,6 +79,7 @@ class Candidate(BaseModel):
     identifiers: list[str]
     code: str | None
     body_site: str | None
+    body_site_code: str | None = None
     exact_authored_on: bool
 
 
@@ -103,6 +104,7 @@ def _candidate(sr: ServiceRequestRecord, ours: OrderRequest) -> Candidate:
         identifiers=[f"{i.system}|{i.value}" for i in sr.identifiers],
         code=sr.codes[0].code if sr.codes else None,
         body_site=sr.body_sites[0].display if sr.body_sites else None,
+        body_site_code=sr.body_sites[0].code if sr.body_sites else None,
         exact_authored_on=sr.authored_on == ours.authored_on,
     )
 

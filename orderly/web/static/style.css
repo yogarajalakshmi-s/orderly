@@ -126,7 +126,38 @@ select { min-width: 220px; padding-right: 32px; }
 .btn:not(.btn-quiet) { background: var(--text); border-color: var(--text); color: #fff; }
 .btn:hover:not(:disabled) { opacity: 0.85; }
 .btn:disabled { background: #fff; border-color: var(--line); color: var(--faint); cursor: not-allowed; }
-.btn-quiet { margin-left: auto; }
+#run-all { margin-left: auto; }
+.btn-reset { margin-left: 0; }
+.run-all-progress { font-size: 14px; margin: 12px 0 0; }
+.run-all-progress a { color: var(--text); }
+.cell-note { display: block; color: var(--muted); font-size: 12px; }
+
+/* ---- review ------------------------------------------------------------------- */
+
+.reviewer { margin-bottom: 16px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.reviewer[hidden] { display: none; }
+.reviewer .field-label { margin: 0; }
+.reviewer input {
+  font: inherit; font-size: 14px; height: 38px; width: 260px; padding: 0 14px;
+  border: 1px solid var(--line); border-radius: 999px; background: #fff; color: var(--text);
+}
+.reviewer .notice { flex-basis: 100%; margin: 0; }
+.review-card { margin-bottom: 24px; }
+.review-section { margin-top: 18px; }
+.review-heading { font-size: 13px; font-weight: 500; color: var(--muted); margin: 0 0 4px; }
+.review-lead { font-size: 17px; font-weight: 600; letter-spacing: -0.01em; margin: 0; }
+.review-text { color: var(--muted); font-size: 14px; margin: 4px 0 0; }
+.candidates { display: grid; grid-template-columns: repeat(var(--cols), 1fr); gap: 16px; margin-top: 22px; }
+.candidate { border: 1px solid var(--line); border-radius: var(--radius); padding: 18px 20px; display: flex; flex-direction: column; }
+.candidate-ref { margin: 0 0 10px; font-weight: 600; }
+.candidate dl { margin: 0 0 16px; display: grid; grid-template-columns: 110px 1fr; gap: 8px 12px; font-size: 14px; flex: 1; }
+.candidate dt { color: var(--muted); }
+.candidate dd { margin: 0; }
+.candidate-note { display: block; color: var(--muted); font-size: 13px; }
+.candidate .btn { align-self: flex-start; }
+.review-footer { display: flex; align-items: center; gap: 16px; margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--grid); }
+.review-footer .btn-quiet { margin-left: 0; }
+.review-footer .review-text { margin: 0; }
 
 .checks { border-top: 1px solid var(--grid); margin-top: 18px; padding-top: 16px; }
 .checks-row { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; font-size: 14px; }
@@ -195,5 +226,6 @@ select { min-width: 220px; padding-right: 32px; }
 @media (max-width: 860px) {
   .cards { grid-template-columns: repeat(2, 1fr); }
   .results { grid-template-columns: 1fr; }
+  .candidates { grid-template-columns: 1fr; }
   .headline { font-size: 30px; }
 }

@@ -159,7 +159,7 @@ def test_run_with_a_registered_runner_stores_the_result(store: ResultStore, ledg
     assert '"ready": true' in web.get("/run").text
 
 
-def test_actions_come_from_the_ledger_and_review_waits_for_phase_5(web: TestClient, ledger: Ledger) -> None:
+def test_actions_come_from_the_ledger(web: TestClient, ledger: Ledger) -> None:
     assert web.get("/api/actions").json() == {"available": True, "phase": 4, "items": []}
     assert "Run a scenario with Orderly" in web.get("/actions").text
 
@@ -168,14 +168,10 @@ def test_actions_come_from_the_ledger_and_review_waits_for_phase_5(web: TestClie
     ledger.transition(a.id, ActionState.DISPATCHED, count_attempt=True)
     ledger.transition(a.id, ActionState.SUCCEEDED, external_id="77")
     rows = web.get("/api/actions").json()["items"]
-    assert [(r["action"], r["state"], r["attempts"], r["fhir_id"]) for r in rows] == [
-        ("Place MRI order", "SUCCEEDED", 1, "ServiceRequest/77")]
+    assert [(r["action"], r["state"], r["attempts"], r["fhir_id"], r["decided_by"]) for r in rows] == [
+        ("Place MRI order", "SUCCEEDED", 1, "ServiceRequest/77", None)]
     html = web.get("/actions").text
     assert "pill-succeeded" in html and "ServiceRequest/77" in html
-
-    assert web.get("/api/review").json() == {"available": False, "phase": 5, "items": []}
-    assert web.post("/api/review/abc", json={"decision": "confirm_present"}).status_code == 409
-    assert "The review queue arrives in build phase 5" in web.get("/review").text
 
 
 def test_reset_cleans_sarahs_record_but_keeps_the_lookalike(client: FhirClient, store: ResultStore, ledger: Ledger) -> None:
@@ -199,3 +195,28 @@ def test_reset_cleans_sarahs_record_but_keeps_the_lookalike(client: FhirClient, 
 
 def test_scenarios_cover_the_chart_spec() -> None:
     assert [s.key for s in SCENARIOS] == ["drop_after_commit", "slow_commit", "fail_before_commit", "lookalike", "crash_recovery"]
+
+
+def test_uncertain_resolved_counts_only_outcomes_settled_by_checking(tmp_path) -> None:
+    from orderly.ledger import ActionState as S, ActionType, Ledger
+
+    ledger = Ledger(str(tmp_path / "l.db"))
+
+    def action(*steps: tuple[S, dict]) -> str:
+        wf = ledger.create_workflow("mri_then_notify", "p1")
+        a = ledger.plan(wf.id, 0, ActionType.CREATE_ORDER, {})
+        for state, evidence in steps:
+            ledger.transition(a.id, state, evidence=evidence)
+        return wf.id
+
+    checked = action((S.DISPATCHED, {}), (S.OUTCOME_UNKNOWN, {}), (S.VERIFIED_PRESENT, {"verdict": "present"}))
+    absent = action((S.DISPATCHED, {}), (S.OUTCOME_UNKNOWN, {}), (S.VERIFIED_ABSENT, {}))
+    ours = action((S.DISPATCHED, {}), (S.OUTCOME_UNKNOWN, {}), (S.NEEDS_HUMAN, {}),
+                  (S.VERIFIED_PRESENT, {"decided_by": "Dana"}))
+    not_ours = action((S.DISPATCHED, {}), (S.OUTCOME_UNKNOWN, {}), (S.NEEDS_HUMAN, {}),
+                      (S.PLANNED, {"decided_by": "Dana"}), (S.DISPATCHED, {}), (S.SUCCEEDED, {}),
+                      (S.VERIFIED_PRESENT, {"read_back": True}))
+    clean = action((S.DISPATCHED, {}), (S.SUCCEEDED, {}))
+
+    assert ledger.stats([checked, absent]).uncertain_resolved == 2
+    assert ledger.stats([ours, not_ours, clean]).uncertain_resolved == 0

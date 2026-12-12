@@ -62,8 +62,9 @@
         chart.getDatasetMeta(i).data.forEach((bar, j) => {
           const value = dataset.data[j];
           if (value === null || value === undefined) return;
-          const sentToPerson = i === 1 && rows[j].orderly_outcome === "needs_human";
-          ctx.fillText(sentToPerson ? `${value} · sent to a person` : String(value), bar.x + 6, bar.y);
+          const outcome = i === 1 ? rows[j].orderly_outcome : null;
+          const note = { needs_human: " · sent to a person", decided_by_person: " · decided by a person" }[outcome] || "";
+          ctx.fillText(`${value}${note}`, bar.x + 6, bar.y);
         });
       });
       ctx.restore();
@@ -159,6 +160,9 @@
     for (const r of data.runs) runs[`${r.scenario}/${r.agent}`] = r;
     const scenarios = Object.fromEntries(data.scenarios.map((s) => [s.key, s]));
     let live = null; // { agent, scenario, status } while a run is in progress
+    let batch = false; // true during "Run all scenarios"
+    const runAllButton = document.getElementById("run-all");
+    const runAllProgress = document.getElementById("run-all-progress");
 
     function say(text, isError) {
       notice.hidden = !text;
@@ -225,14 +229,16 @@
     function refresh() {
       const key = select.value;
       description.textContent = scenarios[key].description;
+      const busy = !!live || batch;
       for (const agent of ["naive", "orderly"]) {
         const avail = data.availability[key][agent];
-        buttons[agent].disabled = !avail.ready || !!live;
+        buttons[agent].disabled = !avail.ready || busy;
         buttons[agent].title = avail.ready ? "" : `Arrives in build phase ${avail.phase}`;
         renderPanel(agent);
       }
-      resetButton.disabled = !!live;
-      select.disabled = !!live;
+      resetButton.disabled = busy;
+      select.disabled = busy;
+      runAllButton.disabled = busy;
     }
 
     async function request(method, url, body) {
@@ -253,6 +259,7 @@
 
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+    // Returns true if the run finished.
     async function runLive(agent) {
       const scenario = select.value;
       const body = { scenario, agent };
@@ -270,13 +277,52 @@
         }
         if (status.status === "error") throw new Error(status.error);
         runs[`${scenario}/${agent}`] = status.result;
+        return true;
       } catch (err) {
         say(err.message, true);
+        return false;
       } finally {
         live = null;
         refresh();
       }
     }
+
+    // Every scenario, naive then Orderly. The look-alike goes last: each run resets
+    // Sarah's record, which would wipe the orders its review card shows.
+    async function runAll() {
+      const keys = data.scenarios.map((s) => s.key).filter((k) => k !== "lookalike");
+      if (scenarios.lookalike) keys.push("lookalike");
+      const plan = keys.flatMap((key) => ["naive", "orderly"]
+        .filter((agent) => data.availability[key][agent].ready)
+        .map((agent) => ({ key, agent })));
+      batch = true;
+      say("");
+      runAllProgress.hidden = false;
+      let needsPerson = 0;
+      try {
+        for (const [i, step] of plan.entries()) {
+          select.value = step.key;
+          runAllProgress.textContent =
+            `Run all · ${i + 1} of ${plan.length} · ${scenarios[step.key].label} · ${data.availability[step.key][step.agent].label}`;
+          refresh();
+          if (!(await runLive(step.agent))) {
+            runAllProgress.textContent += " · stopped: this run failed";
+            return;
+          }
+          if (runs[`${step.key}/${step.agent}`].outcome === "needs_human") needsPerson += 1;
+        }
+        runAllProgress.replaceChildren(`Done: ${plural(plan.length, "run")}.`);
+        if (needsPerson) {
+          runAllProgress.append(` ${needsPerson} order${needsPerson === 1 ? " needs" : "s need"} a person: `,
+            el("a", { href: "/review" }, "open Review"), ".");
+        }
+      } finally {
+        batch = false;
+        refresh();
+      }
+    }
+
+    runAllButton.addEventListener("click", runAll);
 
     for (const [agent, button] of Object.entries(buttons)) {
       button.addEventListener("click", () => runLive(agent));
@@ -297,5 +343,67 @@
     refresh();
   }
 
-  window.Orderly = { renderOrdersChart, initRunPage };
+  // ---- Review ------------------------------------------------------------------------
+
+  function initReviewPage() {
+    const nameInput = document.getElementById("reviewer-name");
+    const notice = document.getElementById("review-notice");
+    const headline = document.getElementById("review-headline");
+    const KEY = "orderly.reviewer";
+    if (nameInput) nameInput.value = localStorage.getItem(KEY) || "";
+
+    function say(text, isError) {
+      notice.hidden = !text;
+      notice.textContent = text || "";
+      notice.classList.toggle("error", !!isError);
+    }
+
+    function updateCount() {
+      const n = document.querySelectorAll(".review-card").length;
+      headline.textContent = n
+        ? `${n} order${n === 1 ? " needs" : "s need"} a person to decide.`
+        : "Nothing needs a person right now.";
+      document.getElementById("review-empty").hidden = n > 0;
+      // Keep the name box while the confirmation message is showing; drop it with the last card.
+      if (!n) nameInput.disabled = true;
+    }
+
+    document.querySelectorAll(".review-card").forEach((card) => {
+      card.querySelectorAll("button[data-decision]").forEach((button) => {
+        button.addEventListener("click", async () => {
+          const name = nameInput.value.trim();
+          if (!name) {
+            say("Type your name first, so the ledger records who decided.", true);
+            nameInput.focus();
+            return;
+          }
+          localStorage.setItem(KEY, name);
+          const body = { decision: button.dataset.decision, resolved_by: name };
+          if (button.dataset.candidate) body.candidate = button.dataset.candidate;
+          card.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+          say("Working…");
+          try {
+            const resp = await fetch(`/api/review/${card.dataset.actionId}`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(body),
+            });
+            const payload = await resp.json().catch(() => ({}));
+            if (!resp.ok) {
+              const detail = Array.isArray(payload.detail) ? payload.detail.map((d) => d.msg).join("; ") : payload.detail;
+              throw new Error(detail || `Request failed (${resp.status})`);
+            }
+            card.remove();
+            updateCount();
+            say(`Decided by ${payload.resolved_by}. ${payload.message}`);
+          } catch (err) {
+            card.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+            say(err.message, true);
+          }
+        });
+      });
+    });
+  }
+
+  window.Orderly = { renderOrdersChart, initRunPage, initReviewPage };
 })();

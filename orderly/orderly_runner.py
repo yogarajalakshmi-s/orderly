@@ -95,12 +95,15 @@ def run_orderly_scenario(
 
 def ledger_timeline(ledger: Ledger, workflow_id: str) -> list[TimelineEntry]:
     """A workflow's state changes and verification checks, oldest first."""
+    # Events and checks first, actions last: the engine may plan a new action while this
+    # runs, and actions are never deleted, so every action they mention is then present.
+    events, checks = ledger.events(workflow_id=workflow_id), ledger.checks(workflow_id=workflow_id)
     actions = {a.id: a for a in ledger.actions(workflow_id=workflow_id)}
     entries = [
         TimelineEntry(state=f"{STEP_LABEL[actions[e.action_id].action_type]} · {e.state.value}", at=e.at, evidence=e.evidence)
-        for e in ledger.events(workflow_id=workflow_id)
+        for e in events
     ]
-    for c in ledger.checks(workflow_id=workflow_id):
+    for c in checks:
         prefix = "Check" if actions[c.action_id].action_type is ActionType.CREATE_ORDER else "Notification check"
         entries.append(TimelineEntry(
             state=f"{prefix} {c.n} of {c.total}: {c.summary}", at=c.at,

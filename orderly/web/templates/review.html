@@ -1,23 +1,77 @@
 {% extends "base.html" %}
 {% block content %}
+{% set n = data.items | length %}
 <section class="hero">
-  <h1 class="headline">{% if data.items %}{{ data.items | length }} order{{ "s" if data.items | length != 1 }} need a person to decide.{% else %}Nothing is waiting for a person.{% endif %}</h1>
-  <p class="source">Source: Orderly review queue</p>
+  <h1 class="headline" id="review-headline" data-count="{{ n }}">
+    {% if n %}{{ n }} order{{ "s" if n != 1 }} need{{ "s" if n == 1 }} a person to decide.{% else %}Nothing needs a person right now.{% endif %}
+  </h1>
+  <p class="subhead">When Orderly can't tell whether an order is its own, it stops before notifying anyone and asks here.</p>
+  <p class="source">Source: Orderly action ledger · candidate orders as Orderly found them in the local HAPI FHIR R4</p>
 </section>
 
-{% if data.items %}
-  {# Phase 5 fills these: candidates side by side plus "It's ours" / "Not ours". #}
-{% else %}
-<section class="card">
+<section class="card reviewer"{% if not n %} hidden{% endif %} id="reviewer">
+  <label class="field-label" for="reviewer-name">Deciding as</label>
+  <input id="reviewer-name" type="text" maxlength="80" placeholder="Your name" autocomplete="name">
+  <p class="notice" id="review-notice" role="status" hidden></p>
+</section>
+
+<div id="review-list">
+  {% for item in data.items %}
+  <article class="card review-card" data-action-id="{{ item.action_id }}">
+    <p class="stat-label">Waiting since {{ item.stopped_at[:19] | replace("T", " ") }} UTC · workflow <span class="mono">{{ item.workflow_id[:8] }}</span></p>
+
+    <div class="review-section">
+      <h2 class="review-heading">What Orderly tried</h2>
+      <p class="review-lead">{{ item.tried }}</p>
+      <p class="review-text">{{ item.what_happened }}</p>
+    </div>
+
+    <div class="review-section">
+      <h2 class="review-heading">Why it stopped</h2>
+      <p class="review-lead">{{ item.why }}</p>
+      <p class="review-text">{{ item.detail }}</p>
+    </div>
+
+    <div class="candidates" style="--cols: {{ item.candidates | length or 1 }}">
+      {% for c in item.candidates %}
+      <div class="candidate">
+        <p class="candidate-ref mono">{{ c.reference }}</p>
+        <dl>
+          <dt>Date placed</dt>
+          <dd>{{ c.placed[:19] | replace("T", " ") if c.placed else "unknown" }} UTC<span class="candidate-note">{{ c.placed_note }}</span></dd>
+          <dt>Identifiers</dt>
+          <dd class="mono">{% for i in c.identifiers %}{{ i }}<br>{% else %}none{% endfor %}</dd>
+          <dt>Procedure</dt>
+          <dd>{{ c.procedure }}</dd>
+          <dt>Body side</dt>
+          <dd>{{ c.body_side }}</dd>
+          <dt>Source</dt>
+          <dd>{{ c.source }}</dd>
+        </dl>
+        <button class="btn" data-decision="confirm_present" data-candidate="{{ c.reference }}">This is ours</button>
+      </div>
+      {% endfor %}
+    </div>
+
+    <div class="review-footer">
+      <button class="btn btn-quiet" data-decision="confirm_absent">Not ours</button>
+      <p class="review-text">None of these is Orderly's order: place it once more with a fresh ID, confirm it, then notify the patient.</p>
+    </div>
+  </article>
+  {% endfor %}
+</div>
+
+<section class="card" id="review-empty"{% if n %} hidden{% endif %}>
   <div class="empty">
-    <p class="empty-title">No uncertain orders.</p>
-    <p class="empty-text">
-      {% if not data.available %}The review queue arrives in build phase {{ data.phase }}. When Orderly can't tell
-      whether an order is its own (for example, Sarah Miller already has the same MRI from 7 days ago),
-      it stops and shows the candidates here so a person can decide.
-      {% else %}When Orderly finds an order it can't call, it will appear here.{% endif %}
-    </p>
+    <p class="empty-title">All clear.</p>
+    <p class="empty-text">No order is waiting for a decision. To see one, run “A similar order already exists”
+      with Orderly on <a href="/run">Run demo</a>: the EMR loses the answer and someone placed the same MRI by hand,
+      so Orderly stops and asks here instead of guessing.</p>
   </div>
 </section>
-{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', path='app.js') }}"></script>
+<script>Orderly.initReviewPage();</script>
 {% endblock %}

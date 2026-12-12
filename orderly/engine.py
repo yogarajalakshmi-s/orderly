@@ -64,6 +64,7 @@ class Engine:
         backoff: Sequence[float] = DEFAULT_BACKOFF,
         sleep: Callable[[float], None] = time.sleep,
         crash_after_order_placed: bool = False,
+        read_back_after_success: bool = False,
     ) -> None:
         self.ledger = ledger
         self.emr = emr
@@ -71,6 +72,9 @@ class Engine:
         self.backoff = tuple(backoff)
         self.sleep = sleep
         self.crash_after_order_placed = crash_after_order_placed
+        # After a person said "not ours", confirm the new order by reading it back before
+        # notifying, instead of trusting the create response alone.
+        self.read_back_after_success = read_back_after_success
 
     # ---- workflows -------------------------------------------------------------------
 
@@ -152,8 +156,23 @@ class Engine:
                 **detail, "reason": "no clear answer from the EMR; check before any retry"})
         if self.crash_after_order_placed and action.action_type is ActionType.CREATE_ORDER:
             os._exit(CRASH_EXIT_CODE)  # die like a killed process: no cleanup, no ledger write
-        return self.ledger.transition(action.id, ActionState.SUCCEEDED, external_id=external_id,
-                                      evidence={"attempt": attempt, "result": _reference(action, external_id)})
+        action = self.ledger.transition(action.id, ActionState.SUCCEEDED, external_id=external_id,
+                                        evidence={"attempt": attempt, "result": _reference(action, external_id)})
+        if self.read_back_after_success and action.action_type is ActionType.CREATE_ORDER:
+            return self._read_back(action)
+        return action
+
+    def _read_back(self, action: Action) -> Action:
+        """One check by correlation identifier, right after a clean success."""
+        result = check_order_once(self.emr, correlation_id(action), OrderRequest(**action.payload), action.created_at, now())
+        result = result.model_copy(update={"checks": 1})
+        self.ledger.record_check(action.id, 1, 1, 0.0, result.verdict.value, check_summary(result),
+                                 {"reason": "read back after placing the order again", "candidates": len(result.candidates)})
+        if result.verdict is Verdict.PRESENT and result.external_id == action.external_id:
+            return self.ledger.transition(action.id, ActionState.VERIFIED_PRESENT, external_id=action.external_id,
+                                          evidence={**result.evidence(), "read_back": True})
+        return self.ledger.transition(action.id, ActionState.OUTCOME_UNKNOWN, evidence={
+            "reason": "the EMR said it saved the order, but reading it back did not find exactly that order"})
 
     def _send(self, action: Action) -> str:
         if action.action_type is ActionType.CREATE_ORDER:
@@ -164,10 +183,10 @@ class Engine:
         if action.action_type is ActionType.CREATE_ORDER:
             order = OrderRequest(**action.payload)
             planned_at = action.created_at
-            check = lambda: check_order_once(self.emr, action.id, order, planned_at, now())  # noqa: E731
+            check = lambda: check_order_once(self.emr, correlation_id(action), order, planned_at, now())  # noqa: E731
         else:
             note = NotificationRequest(**action.payload)
-            check = lambda: check_notification_once(self.emr, action.id, note.patient_id, note.service_request_id)  # noqa: E731
+            check = lambda: check_notification_once(self.emr, correlation_id(action), note.patient_id, note.service_request_id)  # noqa: E731
         def record(n: int, total: int, waited_s: float, result: Verification) -> None:
             self.ledger.record_check(action.id, n, total, waited_s, result.verdict.value, check_summary(result),
                                      {"reason": result.reason, "candidates": len(result.candidates)})
@@ -181,6 +200,15 @@ class Engine:
             Verdict.AMBIGUOUS: ActionState.NEEDS_HUMAN,
         }[result.verdict]
         return self.ledger.transition(action.id, state, external_id=result.external_id, evidence=result.evidence())
+
+
+def correlation_id(action: Action) -> str:
+    """The urn:orderly:action-id value the action's payload carries. Usually the action's
+    own id; a fresh one after a person said "not ours"."""
+    for ident in action.payload.get("identifiers", []):
+        if ident.get("system") == codes.ACTION_ID_SYSTEM:
+            return ident["value"]
+    return action.id
 
 
 def _reference(action: Action, external_id: str) -> str:

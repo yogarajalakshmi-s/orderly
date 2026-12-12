@@ -9,7 +9,6 @@ import inspect
 import threading
 import uuid
 from datetime import datetime
-from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -18,15 +17,17 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from orderly.demo_env import EnvironmentNotReady, reset_demo_patient
+from orderly.demo_env import DEFAULT_PROXY_URL, EnvironmentNotReady, reset_demo_patient
+from orderly.engine import Engine
 from orderly.fhir_client import DEFAULT_BASE_URL, FhirClient
 from orderly.progress import RunProgress
 from orderly.reconcile import CheckPolicy
 from orderly.results import DEFAULT_DB_PATH, ResultStore, ScenarioResult, TimelineEntry
 from orderly.scenarios import AGENT_LABELS, RUNNERS, SCENARIOS, SCENARIOS_BY_KEY, Agent, Runner
-from orderly.ledger import Action, ActionType, Ledger
+from orderly.ledger import Action, ActionType, Ledger, WorkflowStatus
+from orderly.review import Decision, Resolution, ReviewError, pending_reviews, resolve
 from orderly.web.summary import REVIEW_PHASE, Summary, build_summary
 
 HERE = Path(__file__).parent
@@ -85,13 +86,10 @@ def _call_runner(runner: Runner, policy: CheckPolicy | None, progress: RunProgre
     return runner(**kwargs)
 
 
-class ReviewDecision(StrEnum):
-    CONFIRM_PRESENT = "confirm_present"
-    CONFIRM_ABSENT = "confirm_absent"
-
-
 class ReviewRequest(BaseModel):
-    decision: ReviewDecision
+    decision: Decision  # confirm_present = "This is ours", confirm_absent = "Not ours"
+    resolved_by: str = Field(min_length=1, max_length=80, description="who is deciding")
+    candidate: str | None = Field(default=None, description='confirm_present: e.g. "ServiceRequest/123"')
 
 
 class ResetResult(BaseModel):
@@ -110,6 +108,23 @@ class ActionRow(BaseModel):
     state: str
     attempts: int
     fhir_id: str | None
+    decided_by: str | None = None  # e.g. "Dana · This is ours"
+    decided_at: datetime | None = None
+
+
+DECISION_LABELS = {"confirm_present": "This is ours", "confirm_absent": "Not ours"}
+
+
+def _current_outcome(ledger: Ledger, workflow_id: str, stored: str | None) -> str | None:
+    try:
+        wf = ledger.workflow(workflow_id)
+    except KeyError:
+        return stored
+    if wf.status is WorkflowStatus.BLOCKED:
+        return "needs_human"
+    if ledger.decisions([a.id for a in ledger.actions(workflow_id=workflow_id)]):
+        return "decided_by_person"
+    return stored
 
 
 def _fhir_ref(action: Action) -> str | None:
@@ -132,7 +147,12 @@ def create_app(
     runners: dict[tuple[str, Agent], Runner] | None = None,
     fhir_base_url: str = DEFAULT_BASE_URL,
     ledger: Ledger | None = None,
+    emr_url: str | None = None,
 ) -> FastAPI:
+    """`emr_url` is where Orderly writes when resuming after a review: through the fault
+    proxy by default, like every other Orderly write."""
+    emr_url = emr_url or f"{DEFAULT_PROXY_URL}/fhir"
+    review_lock = threading.Lock()
     store = store or ResultStore(DEFAULT_DB_PATH)
     ledger = ledger or Ledger(DEFAULT_DB_PATH)
     runners = RUNNERS if runners is None else runners
@@ -143,6 +163,10 @@ def create_app(
 
     def summary() -> Summary:
         latest = store.latest()
+        # A run's stored outcome is a snapshot; a review decided since then changes it.
+        for key, r in latest.items():
+            if key[1] == Agent.ORDERLY and r.workflow_id:
+                latest[key] = r.model_copy(update={"outcome": _current_outcome(ledger, r.workflow_id, r.outcome)})
         orderly_runs = [r.workflow_id for (_, agent), r in latest.items() if agent == Agent.ORDERLY and r.workflow_id]
         stats = ledger.stats(orderly_runs) if orderly_runs else None
         return build_summary(latest, runners, stats)
@@ -263,22 +287,36 @@ def create_app(
 
     @app.get("/api/actions")
     def get_actions() -> PendingList:
-        rows = [
-            ActionRow(
+        actions = ledger.actions(limit=200)
+        decisions = ledger.decisions([a.id for a in actions])
+        rows = []
+        for a in actions:
+            d = decisions.get(a.id)
+            rows.append(ActionRow(
                 time=a.updated_at, workflow=a.workflow_id[:8], action=ACTION_LABELS[a.action_type],
                 state=a.state.value, attempts=a.attempts, fhir_id=_fhir_ref(a),
-            ).model_dump(mode="json")
-            for a in ledger.actions(limit=200)
-        ]
+                decided_by=f"{d.resolved_by} · {DECISION_LABELS[d.decision]}" if d else None,
+                decided_at=d.resolved_at if d else None,
+            ).model_dump(mode="json"))
         return PendingList(available=True, phase=4, items=rows)
 
     @app.get("/api/review")
     def get_review() -> PendingList:
-        return PendingList(available=False, phase=REVIEW_PHASE, items=[])
+        with FhirClient(fhir_base_url) as hapi:
+            items = pending_reviews(ledger, hapi)
+        return PendingList(available=True, phase=REVIEW_PHASE, items=[i.model_dump(mode="json") for i in items])
 
     @app.post("/api/review/{action_id}")
-    def decide(action_id: str, req: ReviewRequest) -> None:
-        raise HTTPException(409, f"The review queue arrives in build phase {REVIEW_PHASE}.")
+    def decide(action_id: str, req: ReviewRequest) -> Resolution:
+        with review_lock, FhirClient(emr_url, timeout=10.0) as emr:  # one decision at a time
+            factory = lambda **kw: Engine(ledger, emr, backoff=CheckPolicy.from_env().delays(), **kw)  # noqa: E731
+            try:
+                return resolve(ledger, factory, action_id, req.decision, req.resolved_by, req.candidate)
+            except ReviewError as exc:
+                raise HTTPException(exc.status, str(exc)) from exc
+            except httpx.HTTPError as exc:
+                raise HTTPException(503, f"Can't reach the EMR at {emr_url} ({type(exc).__name__}). "
+                                         "Is the fault proxy running?") from exc
 
     return app
 

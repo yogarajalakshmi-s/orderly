@@ -142,6 +142,9 @@ class FhirClient:
         patient_id = resp.headers["Location"].split("Patient/", 1)[1].split("/", 1)[0]
         return _patient_record(self._check(self._http.get(self._url(f"Patient/{patient_id}"))))
 
+    def get_patient(self, patient_id: str) -> PatientRecord:
+        return _patient_record(self._check(self._http.get(self._url(f"Patient/{patient_id}"))))
+
     def find_patients(self, *, name: str | None = None, mrn: str | None = None) -> list[PatientRecord]:
         params: list[tuple[str, str]] = []
         if name:
