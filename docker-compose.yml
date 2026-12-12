@@ -1,0 +1,11 @@
+services:
+  hapi:
+    image: hapiproject/hapi:latest
+    container_name: orderly-hapi
+    ports:
+      - "8080:8080"
+    environment:
+      # Never serve cached search results: reconciliation must see the EMR's
+      # current state, not a snapshot from up to 60s ago (HAPI's default).
+      HAPI_FHIR_REUSE_CACHED_SEARCH_RESULTS_MILLIS: "0"
+      HAPI_FHIR_FHIR_VERSION: R4
