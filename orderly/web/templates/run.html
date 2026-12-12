@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="hero">
+  <h1 class="headline">Run a scenario against the local EMR.</h1>
+  <p class="source">Source: local HAPI FHIR R4, synthetic patient Sarah Miller, through the fault proxy</p>
+</section>
+
+<section class="card controls">
+  <label class="field-label" for="scenario">Scenario</label>
+  <div class="controls-row">
+    <select id="scenario">
+      {% for sc in scenarios %}
+      <option value="{{ sc.key }}">{{ sc.label }}</option>
+      {% endfor %}
+    </select>
+    <button class="btn" data-agent="naive" id="run-naive">Run naive agent</button>
+    <button class="btn" data-agent="orderly" id="run-orderly">Run Orderly</button>
+    <button class="btn btn-quiet" id="reset">Reset</button>
+  </div>
+  <p class="field-help" id="scenario-description"></p>
+  <p class="notice" id="notice" role="status" hidden></p>
+</section>
+
+<section class="results">
+  <div class="card result" id="result-naive"></div>
+  <div class="card result" id="result-orderly"></div>
+</section>
+
+<script type="application/json" id="run-data">{{ {"scenarios": scenarios_data, "availability": availability, "runs": runs} | tojson }}</script>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', path='app.js') }}"></script>
+<script>Orderly.initRunPage(JSON.parse(document.getElementById("run-data").textContent));</script>
+{% endblock %}

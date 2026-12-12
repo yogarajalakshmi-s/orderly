@@ -105,6 +105,56 @@ Runs the same scenario twice against a clean patient with `drop_after_commit`:
 Extra scenarios: `slow_commit`, `fail_before_commit`, look-alike order -> NEEDS_HUMAN, and
 crash recovery (kill the engine mid-workflow, restart, it resumes without duplicating).
 
+## Demo UI (`orderly/web/`)
+
+Orderly's own dashboard. HAPI's built-in web UI is an admin tool and is never shown in the demo.
+
+### Visual style (match this closely)
+Clean, editorial analytics look:
+- White background, lots of whitespace, content centered in a ~1100px column.
+- System font stack (`-apple-system, BlinkMacSystemFont, "Inter", sans-serif`). Near-black text
+  (#111), muted grey captions (#6b7280).
+- Top bar: "Orderly" wordmark on the left, then text tabs. The active tab is a black pill with
+  white text; inactive tabs are grey text. A thin grey line under the bar.
+- One big headline sentence that states the finding in plain words (~36px, semibold, tight
+  letter-spacing), with a small grey "Source:" line under it.
+- A row of 4 stat cards: 1px light-grey border, ~12px radius, very soft shadow, generous padding.
+  Each card: small grey label on top, big number (~44px), one-line grey explanation at the bottom.
+- Below: a wide card with a chart. Bold chart title that states the takeaway, grey subtitle, then
+  horizontal paired bars: blue (#3b5bdb) = naive agent, green (#5bb98b) = Orderly. Thin vertical
+  gridlines, no heavy axes, labels on the left.
+- No gradients, no icons, no colored backgrounds. Status pills (in tables only) use soft tints.
+
+### Tabs
+1. **Overview**
+   - Headline built from the latest results, e.g.
+     "The naive agent placed 2 MRI orders. Orderly placed exactly 1."
+   - Source line: "Source: local HAPI FHIR R4, synthetic patients, scenario drop_after_commit".
+   - Stat cards:
+     - Duplicates prevented: count of scenarios where naive > 1 order and Orderly = 1.
+       Caption "Orders the naive agent would have doubled".
+     - Uncertain outcomes resolved: actions that hit OUTCOME_UNKNOWN and ended VERIFIED_*.
+       Caption "Checked in the EMR, not guessed".
+     - Sent to a person: NEEDS_HUMAN count. Caption "Too close to call, so a human decides".
+     - Notifications held back: notifications not sent because the order wasn't verified yet.
+   - Chart: "Orders created per scenario: naive vs Orderly". One pair of bars per scenario
+     (drop_after_commit, slow_commit, fail_before_commit, look-alike, crash recovery). A thin
+     dashed line at 1 = correct.
+2. **Run demo**: scenario dropdown and three buttons: "Run naive agent", "Run Orderly", "Reset".
+   After a run, show the result as a big number ("2 orders" in blue / "1 order" in green) and a
+   vertical timeline of the action's ledger states with timestamps and the evidence found.
+3. **Actions**: table of ledger rows (time, workflow, action, state pill, attempts, FHIR id).
+4. **Review**: one card per NEEDS_HUMAN action, showing the candidate orders side by side
+   (date, identifiers, code, body site) and two buttons: "It's ours" / "Not ours".
+
+### Tech
+- Served by FastAPI. Jinja templates + one small CSS file + plain JS (no build step).
+- Chart.js from a CDN for the bar chart, styled to the spec above (no legend box; label the
+  two colors in the subtitle instead).
+- JSON endpoints: `GET /api/summary`, `POST /api/run` (scenario, agent), `POST /api/reset`,
+  `GET /api/actions`, `GET /api/review`, `POST /api/review/{id}`.
+- Results of each scenario run are stored (SQLite) so the Overview can show them.
+
 ## Conventions
 - Small modules, type hints, pydantic models for payloads.
 - Every scenario above has a pytest test (tests run against the Docker HAPI instance).
@@ -121,3 +171,4 @@ crash recovery (kill the engine mid-workflow, restart, it resumes without duplic
 4. Ledger + engine + reconciliation; demo showing exactly one order.
 5. Human review queue + look-alike scenario.
 6. Crash recovery, tests for every scenario, README.
+7. Demo UI (see "Demo UI" above).

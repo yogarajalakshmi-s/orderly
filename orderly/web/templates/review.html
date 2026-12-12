@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="hero">
+  <h1 class="headline">{% if data.items %}{{ data.items | length }} order{{ "s" if data.items | length != 1 }} need a person to decide.{% else %}Nothing is waiting for a person.{% endif %}</h1>
+  <p class="source">Source: Orderly review queue</p>
+</section>
+
+{% if data.items %}
+  {# Phase 5 fills these: candidates side by side plus "It's ours" / "Not ours". #}
+{% else %}
+<section class="card">
+  <div class="empty">
+    <p class="empty-title">No uncertain orders.</p>
+    <p class="empty-text">
+      {% if not data.available %}The review queue arrives in build phase {{ data.phase }}. When Orderly can't tell
+      whether an order is its own (for example, Sarah Miller already has the same MRI from 7 days ago),
+      it stops and shows the candidates here so a person can decide.
+      {% else %}When Orderly finds an order it can't call, it will appear here.{% endif %}
+    </p>
+  </div>
+</section>
+{% endif %}
+{% endblock %}

@@ -169,6 +169,9 @@ class FhirClient:
         )
         return ServiceRequestRecord.from_fhir(self._check(resp))
 
+    def delete_service_request(self, sr_id: str) -> None:
+        self._check(self._http.delete(self._url(f"ServiceRequest/{sr_id}")))
+
     def get_service_request(self, sr_id: str) -> ServiceRequestRecord:
         return ServiceRequestRecord.from_fhir(self._check(self._http.get(self._url(f"ServiceRequest/{sr_id}"))))
 

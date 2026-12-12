@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="hero">
+  <h1 class="headline">Every step Orderly takes, recorded before it happens.</h1>
+  <p class="source">Source: Orderly action ledger (SQLite)</p>
+</section>
+
+<section class="card table-card">
+  <table class="table">
+    <thead>
+      <tr><th>Time</th><th>Workflow</th><th>Action</th><th>State</th><th>Attempts</th><th>FHIR id</th></tr>
+    </thead>
+    <tbody>
+      {% for row in data.items %}
+      <tr>
+        <td>{{ row.time }}</td><td>{{ row.workflow }}</td><td>{{ row.action }}</td>
+        <td><span class="pill pill-{{ row.state | lower }}">{{ row.state }}</span></td>
+        <td>{{ row.attempts }}</td><td class="mono">{{ row.fhir_id or "—" }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% if not data.items %}
+  <div class="empty">
+    <p class="empty-title">No actions yet.</p>
+    <p class="empty-text">
+      {% if not data.available %}The action ledger arrives in build phase {{ data.phase }}. From then on, each
+      order and notification shows up here with its state, attempts and FHIR id.
+      {% else %}Run a scenario with Orderly and its actions will be listed here.{% endif %}
+    </p>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

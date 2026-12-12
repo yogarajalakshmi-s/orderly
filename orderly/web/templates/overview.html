@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="hero">
+  <h1 class="headline">{{ s.headline }}</h1>
+  <p class="source">{{ s.source }}</p>
+</section>
+
+<section class="cards">
+  {% for card in s.cards %}
+  <div class="card stat{% if card.pending %} pending{% endif %}">
+    <div class="stat-label">{{ card.label }}</div>
+    <div class="stat-value">{{ card.value }}</div>
+    <div class="stat-caption">{{ card.caption }}</div>
+  </div>
+  {% endfor %}
+</section>
+
+<section class="card chart-card">
+  <h2 class="chart-title">
+    {% if s.has_results %}Orders created per scenario: naive vs Orderly{% else %}Orders created per scenario will appear here{% endif %}
+  </h2>
+  <p class="chart-subtitle">
+    <span class="c-naive">Blue</span> = naive agent, <span class="c-orderly">green</span> = Orderly.
+    The dashed line at 1 is the correct number of orders.
+  </p>
+
+  {% if s.has_results %}
+    <div class="chart-wrap" style="height: {{ 64 + 56 * s.chart|length }}px">
+      <canvas id="orders-chart" aria-label="Orders created per scenario, naive agent vs Orderly" role="img"></canvas>
+    </div>
+    <script type="application/json" id="chart-data">{{ chart_data | tojson }}</script>
+  {% else %}
+    <div class="empty">
+      <p class="empty-title">No scenario has been run yet.</p>
+      <p class="empty-text">Each scenario gets a pair of bars once it runs. The naive agent arrives in
+        build phase 3 and Orderly in phase 4; then use <a href="/run">Run demo</a>.</p>
+    </div>
+    <ul class="ghost-rows">
+      {% for row in s.chart %}
+      <li><span class="ghost-label">{{ row.label }}</span><span class="ghost-note">{{ row.note }}</span></li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+</section>
+{% endblock %}
+
+{% block scripts %}
+{% if s.has_results %}
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<script src="{{ url_for('static', path='app.js') }}"></script>
+<script>Orderly.renderOrdersChart("orders-chart", JSON.parse(document.getElementById("chart-data").textContent));</script>
+{% endif %}
+{% endblock %}
