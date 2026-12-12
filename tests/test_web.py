@@ -220,3 +220,12 @@ def test_uncertain_resolved_counts_only_outcomes_settled_by_checking(tmp_path) -
 
     assert ledger.stats([checked, absent]).uncertain_resolved == 2
     assert ledger.stats([ours, not_ours, clean]).uncertain_resolved == 0
+
+
+def test_dashboard_works_offline_with_the_vendored_chart_js(web: TestClient, store: ResultStore) -> None:
+    store.record(_result("drop_after_commit", Agent.NAIVE, 2))  # so the Overview draws its chart
+    html = web.get("/").text
+    assert "/static/vendor/chart.umd.js" in html
+    assert "cdn." not in html and "https://" not in html  # nothing loaded from the internet
+    js = web.get("/static/vendor/chart.umd.js")
+    assert js.status_code == 200 and "Chart.js v4.4.1" in js.text[:200]
