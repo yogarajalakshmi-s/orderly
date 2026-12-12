@@ -1,0 +1,77 @@
+# Production: HAPI FHIR, the fault proxy, the dashboard and Caddy, on linux/arm64.
+# Only Caddy is reachable from outside (80/443); HAPI and the proxy have no published ports.
+# Settings come from .env (see .env.example).
+#   docker compose -f docker-compose.prod.yml up -d --build
+
+x-orderly: &orderly
+  platform: linux/arm64
+  restart: unless-stopped
+
+services:
+  hapi:
+    <<: *orderly
+    image: hapiproject/hapi:latest
+    environment:
+      # Never serve cached search results: reconciliation must see the EMR's current state.
+      HAPI_FHIR_REUSE_CACHED_SEARCH_RESULTS_MILLIS: "0"
+      HAPI_FHIR_FHIR_VERSION: R4
+      # The JVM sizes its heap from the memory limit below.
+      JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=70.0"
+    mem_limit: ${HAPI_MEM_LIMIT:-2g}
+
+  # One-shot, on every `up`: waits for HAPI to answer, then creates the synthetic patients
+  # and the 7-day-old look-alike order. Safe to repeat.
+  seed:
+    <<: *orderly
+    restart: "no"
+    build: {context: ., target: dashboard}
+    image: orderly-dashboard
+    command: ["python", "-m", "scripts.seed", "--lookalike", "--wait", "900"]
+    environment:
+      ORDERLY_FHIR_BASE_URL: http://hapi:8080/fhir
+    depends_on: [hapi]
+
+  proxy:
+    <<: *orderly
+    build: {context: ., target: proxy}
+    image: orderly-proxy
+    environment:
+      ORDERLY_UPSTREAM_URL: http://hapi:8080
+    depends_on: [hapi]
+
+  dashboard:
+    <<: *orderly
+    build: {context: ., target: dashboard}
+    image: orderly-dashboard
+    environment:
+      ORDERLY_FHIR_BASE_URL: http://hapi:8080/fhir
+      ORDERLY_PROXY_URL: http://proxy:8081
+      ORDERLY_DB: /data/orderly.db
+      ORDERLY_RATE_LIMIT: ${ORDERLY_RATE_LIMIT:-10}
+      # Only Caddy can reach the dashboard, so trust its X-Forwarded-For (the visitor's
+      # address, for the rate limit).
+      FORWARDED_ALLOW_IPS: "*"
+    volumes:
+      - orderly-data:/data
+    depends_on:
+      seed: {condition: service_completed_successfully}
+      proxy: {condition: service_started}
+
+  caddy:
+    <<: *orderly
+    image: caddy:2
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    environment:
+      ORDERLY_DOMAIN: ${ORDERLY_DOMAIN:?set ORDERLY_DOMAIN in .env}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on: [dashboard]
+
+volumes:
+  orderly-data:
+  caddy-data:
+  caddy-config:

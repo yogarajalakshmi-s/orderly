@@ -161,6 +161,8 @@
     const scenarios = Object.fromEntries(data.scenarios.map((s) => [s.key, s]));
     let live = null; // { agent, scenario, status } while a run is in progress
     let batch = false; // true during "Run all scenarios"
+    let othersBusy = null; // "A run is in progress: …" when another visitor is running something
+    const busyNote = document.getElementById("busy-note");
     const runAllButton = document.getElementById("run-all");
     const runAllProgress = document.getElementById("run-all-progress");
 
@@ -229,7 +231,9 @@
     function refresh() {
       const key = select.value;
       description.textContent = scenarios[key].description;
-      const busy = !!live || batch;
+      const busy = !!live || batch || !!othersBusy;
+      busyNote.hidden = !othersBusy;
+      busyNote.textContent = othersBusy || "";
       for (const agent of ["naive", "orderly"]) {
         const avail = data.availability[key][agent];
         buttons[agent].disabled = !avail.ready || busy;
@@ -287,40 +291,69 @@
       }
     }
 
-    // Every scenario, naive then Orderly. The look-alike goes last: each run resets
-    // Sarah's record, which would wipe the orders its review card shows.
+    // Every scenario, naive then Orderly, run by the server in one go (it holds the run
+    // lock throughout, so no one else's run lands in between). The look-alike goes last.
     async function runAll() {
-      const keys = data.scenarios.map((s) => s.key).filter((k) => k !== "lookalike");
-      if (scenarios.lookalike) keys.push("lookalike");
-      const plan = keys.flatMap((key) => ["naive", "orderly"]
-        .filter((agent) => data.availability[key][agent].ready)
-        .map((agent) => ({ key, agent })));
       batch = true;
       say("");
       runAllProgress.hidden = false;
-      let needsPerson = 0;
+      runAllProgress.textContent = "Run all · starting…";
+      refresh();
       try {
-        for (const [i, step] of plan.entries()) {
-          select.value = step.key;
-          runAllProgress.textContent =
-            `Run all · ${i + 1} of ${plan.length} · ${scenarios[step.key].label} · ${data.availability[step.key][step.agent].label}`;
-          refresh();
-          if (!(await runLive(step.agent))) {
-            runAllProgress.textContent += " · stopped: this run failed";
-            return;
+        let st = await request("POST", "/api/run-all/start", { checks: checkPolicy() });
+        for (;;) {
+          for (const r of st.results) runs[`${r.scenario}/${r.agent}`] = r;
+          if (st.status !== "running") break;
+          const cur = st.current;
+          if (cur) {
+            select.value = cur.scenario;
+            live = cur.status === "running" ? { agent: cur.agent, scenario: cur.scenario, status: cur } : null;
+            runAllProgress.textContent =
+              `Run all · ${st.step} of ${st.total} · ${scenarios[cur.scenario].label} · ${data.availability[cur.scenario][cur.agent].label}`;
           }
-          if (runs[`${step.key}/${step.agent}`].outcome === "needs_human") needsPerson += 1;
+          refresh();
+          await sleep(300);
+          st = await request("GET", `/api/run-all/${st.batch_id}`);
         }
-        runAllProgress.replaceChildren(`Done: ${plural(plan.length, "run")}.`);
-        if (needsPerson) {
-          runAllProgress.append(` ${needsPerson} order${needsPerson === 1 ? " needs" : "s need"} a person: `,
+        live = null;
+        if (st.status === "error") {
+          runAllProgress.textContent = "Run all stopped.";
+          say(st.error, true);
+          return;
+        }
+        runAllProgress.replaceChildren(`Done: ${plural(st.total, "run")}.`);
+        if (st.needs_person) {
+          runAllProgress.append(` ${st.needs_person} order${st.needs_person === 1 ? " needs" : "s need"} a person: `,
             el("a", { href: "/review" }, "open Review"), ".");
         }
+      } catch (err) {
+        runAllProgress.hidden = true;
+        say(err.message, true);
       } finally {
         batch = false;
+        live = null;
         refresh();
       }
     }
+
+    // Is another visitor running something? Checked while this page is idle.
+    async function checkBusy() {
+      if (live || batch) return;
+      try {
+        const b = await request("GET", "/api/busy");
+        const was = othersBusy;
+        othersBusy = b.busy ? b.message : null;
+        if (was && !othersBusy) {
+          // Their run just finished: show its results here too.
+          for (const r of (await request("GET", "/api/summary")).runs) runs[`${r.scenario}/${r.agent}`] = r;
+        }
+        if (was !== othersBusy) refresh();
+      } catch {
+        // A missed check is harmless; the next one comes in 2 s.
+      }
+    }
+    setInterval(checkBusy, 2000);
+    checkBusy();
 
     runAllButton.addEventListener("click", runAll);
 

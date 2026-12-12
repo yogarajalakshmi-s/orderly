@@ -10,10 +10,11 @@ import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -28,6 +29,8 @@ from orderly.results import DEFAULT_DB_PATH, ResultStore, ScenarioResult, Timeli
 from orderly.scenarios import AGENT_LABELS, RUNNERS, SCENARIOS, SCENARIOS_BY_KEY, Agent, Runner
 from orderly.ledger import Action, ActionType, Ledger, WorkflowStatus
 from orderly.review import Decision, Resolution, ReviewError, pending_reviews, resolve
+from orderly.web.busy import EmrLock
+from orderly.web.ratelimit import RateLimiter
 from orderly.web.summary import REVIEW_PHASE, Summary, build_summary
 
 HERE = Path(__file__).parent
@@ -53,6 +56,29 @@ class RunStatus(BaseModel):
     waiting: str | None = None  # e.g. "Waiting 2s before check 3 of 4…"
     result: ScenarioResult | None = None
     error: str | None = None
+
+
+class RunAllRequest(BaseModel):
+    checks: CheckPolicy | None = None
+
+
+class RunAllStatus(BaseModel):
+    """GET /api/run-all/{batch_id}: Run all's progress. `current` is the step running now."""
+
+    batch_id: str
+    status: str  # "running", "done" or "error"
+    step: int  # 1-based; the step running now, or the last one
+    total: int
+    current: RunStatus | None
+    results: list[ScenarioResult]  # finished steps, in order
+    needs_person: int
+    error: str | None = None
+
+
+class BusyStatus(BaseModel):
+    busy: bool
+    what: str | None
+    message: str | None
 
 
 class _Job:
@@ -148,17 +174,22 @@ def create_app(
     fhir_base_url: str = DEFAULT_BASE_URL,
     ledger: Ledger | None = None,
     emr_url: str | None = None,
+    rate_limiter: RateLimiter | None = None,
 ) -> FastAPI:
     """`emr_url` is where Orderly writes when resuming after a review: through the fault
-    proxy by default, like every other Orderly write."""
+    proxy by default, like every other Orderly write. `rate_limiter` limits runs, Run all,
+    resets and review decisions per address (off unless given; the served app turns it on)."""
     emr_url = emr_url or f"{DEFAULT_PROXY_URL}/fhir"
-    review_lock = threading.Lock()
+    emr_lock = EmrLock()  # one run, Run all, reset or review decision at a time
     store = store or ResultStore(DEFAULT_DB_PATH)
     ledger = ledger or Ledger(DEFAULT_DB_PATH)
     runners = RUNNERS if runners is None else runners
     templates = Jinja2Templates(directory=HERE / "templates")
 
     app = FastAPI(title="Orderly demo")
+    app.state.emr_lock = emr_lock
+    app.state.rate_limiter = rate_limiter
+    limited = [Depends(rate_limiter.dependency)] if rate_limiter else []
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
 
     def summary() -> Summary:
@@ -212,6 +243,31 @@ def create_app(
 
     jobs: dict[str, _Job] = {}
     jobs_lock = threading.Lock()
+    batch_runs: dict[str, Callable[[], RunAllStatus]] = {}
+
+    def busy() -> HTTPException:
+        return HTTPException(409, emr_lock.busy_message())
+
+    def what(req: RunRequest) -> str:
+        return f"“{SCENARIOS_BY_KEY[req.scenario].label}” with {AGENT_LABELS[req.agent]}"
+
+    def register(job: _Job) -> None:
+        with jobs_lock:
+            jobs[job.run_id] = job
+            for old in list(jobs)[:-50]:  # keep the last 50
+                jobs.pop(old)
+
+    def execute(job: _Job, runner: Runner) -> None:
+        """Run one job to the end; errors are kept on the job, shown on the page."""
+        try:
+            job.result = _call_runner(runner, job.req.checks, job.progress)
+            store.record(job.result)
+        except EnvironmentNotReady as exc:
+            job.error = str(exc)
+        except Exception as exc:  # shown on the page instead of vanishing in a thread
+            job.error = f"The run failed: {type(exc).__name__}: {exc}"
+        finally:
+            job.done.set()
 
     def runner_for(req: RunRequest) -> Runner:
         scenario = SCENARIOS_BY_KEY.get(req.scenario)
@@ -226,40 +282,105 @@ def create_app(
             )
         return runner
 
-    @app.post("/api/run")
+    @app.post("/api/run", dependencies=limited)
     def run(req: RunRequest) -> ScenarioResult:
         """Run and wait for the result (scripts and tests)."""
         runner = runner_for(req)
+        if not emr_lock.try_acquire(what(req)):
+            raise busy()
         try:
             result = _call_runner(runner, req.checks, None)
         except EnvironmentNotReady as exc:
             raise HTTPException(503, str(exc)) from exc
+        finally:
+            emr_lock.release()
         store.record(result)
         return result
 
-    @app.post("/api/run/start")
+    @app.post("/api/run/start", dependencies=limited)
     def start_run(req: RunRequest) -> RunStatus:
         """Start a run in the background; poll GET /api/run/{run_id} to watch it."""
         runner = runner_for(req)
+        if not emr_lock.try_acquire(what(req)):
+            raise busy()
         job = _Job(str(uuid.uuid4()), req)
+        register(job)
 
         def work() -> None:
             try:
-                job.result = _call_runner(runner, req.checks, job.progress)
-                store.record(job.result)
-            except EnvironmentNotReady as exc:
-                job.error = str(exc)
-            except Exception as exc:  # shown on the page instead of vanishing in a thread
-                job.error = f"The run failed: {type(exc).__name__}: {exc}"
+                execute(job, runner)
             finally:
-                job.done.set()
+                emr_lock.release()
 
-        with jobs_lock:
-            jobs[job.run_id] = job
-            for old in list(jobs)[:-50]:  # keep the last 50
-                jobs.pop(old)
         threading.Thread(target=work, daemon=True, name=f"run-{job.run_id[:8]}").start()
         return job.status()
+
+    def run_all_plan(checks: CheckPolicy | None) -> list[RunRequest]:
+        """Every scenario, naive then Orderly. The look-alike goes last: each run resets
+        Sarah's record, which would wipe the orders its review card shows."""
+        keys = [sc.key for sc in SCENARIOS if sc.key != "lookalike"]
+        keys += [sc.key for sc in SCENARIOS if sc.key == "lookalike"]
+        return [RunRequest(scenario=k, agent=a, checks=checks if a is Agent.ORDERLY else None)
+                for k in keys for a in (Agent.NAIVE, Agent.ORDERLY) if (k, a) in runners]
+
+    @app.post("/api/run-all/start", dependencies=limited)
+    def start_run_all(req: RunAllRequest) -> RunAllStatus:
+        """Run every scenario with both agents, holding the lock from first step to last,
+        so no other visitor's run can slip in between. Poll GET /api/run-all/{batch_id}."""
+        plan = run_all_plan(req.checks)
+        if not plan:
+            raise HTTPException(409, "No scenario can run yet.")
+        if not emr_lock.try_acquire(f"Run all scenarios, step 1 of {len(plan)}: {what(plan[0])}"):
+            raise busy()
+        batch_id = str(uuid.uuid4())
+        state = {"step": 1, "job": None, "results": [], "error": None, "done": False}
+
+        def status() -> RunAllStatus:
+            results: list[ScenarioResult] = list(state["results"])
+            job: _Job | None = state["job"]
+            return RunAllStatus(
+                batch_id=batch_id,
+                status="error" if state["error"] else "done" if state["done"] else "running",
+                step=state["step"], total=len(plan),
+                current=job.status() if job else None,
+                results=results,
+                needs_person=sum(r.outcome == "needs_human" for r in results),
+                error=state["error"],
+            )
+
+        def work() -> None:
+            try:
+                for i, step in enumerate(plan, start=1):
+                    emr_lock.describe(f"Run all scenarios, step {i} of {len(plan)}: {what(step)}")
+                    job = _Job(str(uuid.uuid4()), step)
+                    register(job)
+                    state["step"], state["job"] = i, job
+                    execute(job, runners[(step.scenario, step.agent)])
+                    if job.error:
+                        state["error"] = f"Step {i} of {len(plan)} ({what(step)}) failed: {job.error}"
+                        return
+                    state["results"].append(job.result)
+            finally:
+                state["done"] = True
+                emr_lock.release()
+
+        batch_runs[batch_id] = status
+        for old in list(batch_runs)[:-10]:
+            batch_runs.pop(old)
+        threading.Thread(target=work, daemon=True, name=f"run-all-{batch_id[:8]}").start()
+        return status()
+
+    @app.get("/api/run-all/{batch_id}")
+    def run_all_status(batch_id: str) -> RunAllStatus:
+        status = batch_runs.get(batch_id)
+        if status is None:
+            raise HTTPException(404, "Unknown Run all")
+        return status()
+
+    @app.get("/api/busy")
+    def get_busy() -> BusyStatus:
+        holder = emr_lock.holder
+        return BusyStatus(busy=holder is not None, what=holder, message=emr_lock.busy_message() if holder else None)
 
     @app.get("/api/run/{run_id}")
     def run_status(run_id: str) -> RunStatus:
@@ -268,10 +389,12 @@ def create_app(
             raise HTTPException(404, "Unknown run")
         return job.status()
 
-    @app.post("/api/reset")
+    @app.post("/api/reset", dependencies=limited)
     def reset() -> ResetResult:
         """Give Sarah Miller a clean record: remove her notifications and MRI orders,
         keeping the 7-day-old look-alike (which the look-alike scenario needs)."""
+        if not emr_lock.try_acquire("a reset of Sarah Miller's record"):
+            raise busy()
         try:
             with FhirClient(fhir_base_url) as fhir:
                 report = reset_demo_patient(fhir)
@@ -280,6 +403,8 @@ def create_app(
             raise HTTPException(503, str(exc)) from exc
         except httpx.HTTPError as exc:
             raise HTTPException(503, f"Can't reach HAPI FHIR at {fhir_base_url} ({exc.__class__.__name__}).") from exc
+        finally:
+            emr_lock.release()
         o, n = report.deleted_orders, report.deleted_notifications
         message = (f"Removed {o} order{'s' if o != 1 else ''} and {n} notification{'s' if n != 1 else ''} "
                    "from Sarah Miller's record (kept the 7-day-old look-alike).")
@@ -306,9 +431,12 @@ def create_app(
             items = pending_reviews(ledger, hapi)
         return PendingList(available=True, phase=REVIEW_PHASE, items=[i.model_dump(mode="json") for i in items])
 
-    @app.post("/api/review/{action_id}")
+    @app.post("/api/review/{action_id}", dependencies=limited)
     def decide(action_id: str, req: ReviewRequest) -> Resolution:
-        with review_lock, FhirClient(emr_url, timeout=10.0) as emr:  # one decision at a time
+        # It writes through the fault proxy, so it can't share the EMR with a run.
+        if not emr_lock.try_acquire("a review decision"):
+            raise busy()
+        with FhirClient(emr_url, timeout=10.0) as emr:
             factory = lambda **kw: Engine(ledger, emr, backoff=CheckPolicy.from_env().delays(), **kw)  # noqa: E731
             try:
                 return resolve(ledger, factory, action_id, req.decision, req.resolved_by, req.candidate)
@@ -317,8 +445,10 @@ def create_app(
             except httpx.HTTPError as exc:
                 raise HTTPException(503, f"Can't reach the EMR at {emr_url} ({type(exc).__name__}). "
                                          "Is the fault proxy running?") from exc
+            finally:
+                emr_lock.release()
 
     return app
 
 
-app = create_app()
+app = create_app(rate_limiter=RateLimiter.from_env())

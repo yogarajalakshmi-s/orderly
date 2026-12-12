@@ -1,0 +1,13 @@
+# HTTPS for the domain (a Let's Encrypt certificate, renewed automatically), then the
+# dashboard. Public demo: no login. ORDERLY_DOMAIN comes from .env.
+# Caddy replaces any X-Forwarded-For a visitor sends with their real address, which the
+# dashboard's per-IP rate limit relies on.
+{$ORDERLY_DOMAIN} {
+	encode gzip
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+	reverse_proxy dashboard:8000
+}
