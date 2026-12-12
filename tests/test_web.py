@@ -16,7 +16,7 @@ from orderly.results import ResultStore, ScenarioResult
 from orderly.scenarios import SCENARIOS, Agent
 from orderly.web.app import create_app
 from orderly.web.summary import build_summary
-from scripts.seed import seed
+from orderly.seeding import seed
 
 
 @pytest.fixture
@@ -170,7 +170,8 @@ def test_reset_cleans_sarahs_record_but_keeps_the_lookalike(client: FhirClient, 
 
     assert resp.status_code == 200
     body = resp.json()
-    assert body["deleted"] >= 1 and body["kept_lookalike"] is True
+    assert body["deleted_orders"] >= 1
+    assert "kept the 7-day-old look-alike" in body["message"]
     remaining = client.search_service_requests(patient_id=sarah.id)
     assert [sr.id for sr in remaining] == [seeded.lookalike.id]
     assert stray.id not in {sr.id for sr in remaining}

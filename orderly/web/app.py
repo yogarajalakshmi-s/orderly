@@ -16,14 +16,13 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
-from orderly import codes
+from orderly.demo_env import EnvironmentNotReady, reset_demo_patient
 from orderly.fhir_client import DEFAULT_BASE_URL, FhirClient
 from orderly.results import DEFAULT_DB_PATH, ResultStore, ScenarioResult
 from orderly.scenarios import AGENT_LABELS, RUNNERS, SCENARIOS, SCENARIOS_BY_KEY, Agent, Runner
 from orderly.web.summary import LEDGER_PHASE, REVIEW_PHASE, Summary, build_summary
 
 HERE = Path(__file__).parent
-DEMO_PATIENT_MRN = "SYN-0001"  # Sarah Miller
 
 TABS = [("overview", "Overview", "/"), ("run", "Run demo", "/run"),
         ("actions", "Actions", "/actions"), ("review", "Review", "/review")]
@@ -44,8 +43,8 @@ class ReviewRequest(BaseModel):
 
 
 class ResetResult(BaseModel):
-    deleted: int
-    kept_lookalike: bool
+    deleted_orders: int
+    deleted_notifications: int
     message: str
 
 
@@ -122,30 +121,28 @@ def create_app(
                 f"{AGENT_LABELS[req.agent]} can't run {scenario.label} yet: "
                 f"it arrives in build phase {scenario.phase_for(req.agent)}.",
             )
-        result = runner()
+        try:
+            result = runner()
+        except EnvironmentNotReady as exc:
+            raise HTTPException(503, str(exc)) from exc
         store.record(result)
         return result
 
     @app.post("/api/reset")
     def reset() -> ResetResult:
-        """Give the demo patient a clean record again: remove every MRI order on Sarah
-        Miller except the seeded look-alike (which the look-alike scenario needs)."""
+        """Give Sarah Miller a clean record: remove her notifications and MRI orders,
+        keeping the 7-day-old look-alike (which the look-alike scenario needs)."""
         try:
             with FhirClient(fhir_base_url) as fhir:
-                patients = fhir.find_patients(mrn=DEMO_PATIENT_MRN)
-                if len(patients) != 1:
-                    raise HTTPException(409, "Demo patient not found. Run `uv run python -m scripts.seed --lookalike`.")
-                orders = fhir.search_service_requests(patient_id=patients[0].id)
-                to_delete = [o for o in orders if o.identifier(codes.LEGACY_ORDER_SYSTEM) is None]
-                for o in to_delete:
-                    fhir.delete_service_request(o.id)
+                report = reset_demo_patient(fhir)
+        except EnvironmentNotReady as exc:
+            raise HTTPException(503, str(exc)) from exc
         except httpx.HTTPError as exc:
             raise HTTPException(503, f"Can't reach HAPI FHIR at {fhir_base_url} ({exc.__class__.__name__}).") from exc
-        kept = len(orders) > len(to_delete)
-        n = len(to_delete)
-        message = f"Removed {n} order{'s' if n != 1 else ''} from Sarah Miller's record"
-        message += " (kept the 7-day-old look-alike)." if kept else "."
-        return ResetResult(deleted=n, kept_lookalike=kept, message=message)
+        o, n = report.deleted_orders, report.deleted_notifications
+        message = (f"Removed {o} order{'s' if o != 1 else ''} and {n} notification{'s' if n != 1 else ''} "
+                   "from Sarah Miller's record (kept the 7-day-old look-alike).")
+        return ResetResult(deleted_orders=o, deleted_notifications=n, message=message)
 
     @app.get("/api/actions")
     def get_actions() -> PendingList:

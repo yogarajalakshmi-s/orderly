@@ -15,6 +15,8 @@ import httpx
 from orderly import codes
 from orderly.models import (
     Coding,
+    CommunicationRecord,
+    NotificationRequest,
     OrderRequest,
     PatientRecord,
     ServiceRequestRecord,
@@ -201,6 +203,23 @@ class FhirClient:
         if authored_to:
             params.append(("authored", f"le{authored_to.isoformat()}"))
         return [ServiceRequestRecord.from_fhir(r) for r in self._search("ServiceRequest", params)]
+
+    # ---- communications (patient notifications) -----------------------------------
+
+    def create_communication(self, notification: NotificationRequest) -> CommunicationRecord:
+        resp = self._http.post(
+            self._url("Communication"),
+            json=notification.to_fhir(),
+            headers={"Prefer": "return=representation"},
+        )
+        return CommunicationRecord.from_fhir(self._check(resp))
+
+    def search_communications(self, *, patient_id: str) -> list[CommunicationRecord]:
+        params = [("_count", "100"), ("subject", f"Patient/{patient_id}")]
+        return [CommunicationRecord.from_fhir(r) for r in self._search("Communication", params)]
+
+    def delete_communication(self, comm_id: str) -> None:
+        self._check(self._http.delete(self._url(f"Communication/{comm_id}")))
 
 
 def _patient_record(resource: dict[str, Any]) -> PatientRecord:

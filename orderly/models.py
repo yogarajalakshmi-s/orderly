@@ -100,3 +100,41 @@ class PatientRecord(BaseModel):
     id: str
     name: str
     mrn: str | None
+
+
+class NotificationRequest(BaseModel):
+    """A message to the patient about an order: an R4 Communication."""
+
+    patient_id: str
+    service_request_id: str
+    text: str = "Your MRI of the left knee has been ordered. We will contact you to schedule it."
+    sent: datetime = Field(default_factory=utc_now)
+
+    def to_fhir(self) -> dict[str, Any]:
+        patient = {"reference": f"Patient/{self.patient_id}"}
+        return {
+            "resourceType": "Communication",
+            "status": "completed",
+            "subject": patient,
+            "recipient": [patient],
+            "about": [{"reference": f"ServiceRequest/{self.service_request_id}"}],
+            "sent": self.sent.isoformat(),
+            "payload": [{"contentString": self.text}],
+        }
+
+
+class CommunicationRecord(BaseModel):
+    id: str
+    patient_id: str | None
+    about: list[str]  # references, e.g. "ServiceRequest/123"
+    raw: dict[str, Any] = Field(repr=False)
+
+    @classmethod
+    def from_fhir(cls, resource: dict[str, Any]) -> CommunicationRecord:
+        subject = resource.get("subject", {}).get("reference", "")
+        return cls(
+            id=resource["id"],
+            patient_id=subject.split("/", 1)[1] if subject.startswith("Patient/") else None,
+            about=[a["reference"] for a in resource.get("about", []) if "reference" in a],
+            raw=resource,
+        )

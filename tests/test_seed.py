@@ -8,7 +8,7 @@ from datetime import timedelta
 from orderly import codes
 from orderly.fhir_client import FhirClient
 from orderly.models import OrderRequest, utc_now
-from scripts.seed import LOOKALIKE_ORDER_ID, PATIENTS, seed
+from orderly.seeding import LOOKALIKE_ORDER_ID, PATIENTS, seed
 
 
 def test_seeding_twice_creates_no_duplicates(client: FhirClient) -> None:

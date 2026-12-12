@@ -57,3 +57,15 @@ Runner = Callable[[], ScenarioResult]
 result. It must leave the EMR in a state where Reset gives a clean patient again."""
 
 RUNNERS: dict[tuple[str, Agent], Runner] = {}
+
+
+def _register_naive_runners() -> None:
+    from functools import partial
+
+    from orderly.naive_agent import run_naive_scenario
+
+    for scenario in SCENARIOS:
+        RUNNERS[(scenario.key, Agent.NAIVE)] = partial(run_naive_scenario, scenario.key)
+
+
+_register_naive_runners()
