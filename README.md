@@ -5,6 +5,8 @@ that write into EMRs.
 
 ![Orderly's Overview: the naive agent placed 2 MRI orders, Orderly placed exactly 1](docs/overview.png)
 
+**Live demo: <https://34-73-41-248.sslip.io>** (public; synthetic data only)
+
 All data in this project is synthetic. No real patient information is used anywhere.
 
 ## The problem
@@ -105,6 +107,7 @@ To set the fault by hand: `curl -X POST localhost:8081/_faults -H 'content-type:
 | `ORDERLY_CHECKS` | `4` | Checks before Orderly decides "not saved" |
 | `ORDERLY_CHECK_FIRST_DELAY_S` | `0.5` | Seconds before the first check |
 | `ORDERLY_CHECK_BACKOFF` | `2.0` | Each wait is this many times the last one |
+| `ORDERLY_RATE_LIMIT` | `10` (served app) | Runs, Run all, resets and review decisions per visitor address per minute; `0` turns it off |
 | `ORDERLY_FAULT_MODE`, `ORDERLY_FAULT_DELAY_S`, `ORDERLY_FAULT_TIMES`, `ORDERLY_STRIP_IDENTIFIERS` | `pass`, `5`, unlimited, off | The fault proxy's starting state |
 
 ### Tests
@@ -117,6 +120,117 @@ The tests run against the real HAPI in Docker (they skip if it isn't up), and st
 fault proxy on a free port, so the proxy and dashboard above don't need to be running. Every
 scenario has a test, as do both review buttons, crash recovery, and the rule that no
 notification is sent before an order is confirmed. The full suite takes about a minute.
+
+## Deploy
+
+The live demo runs at <https://34-73-41-248.sslip.io> on a Google Cloud e2-medium VM
+(Ubuntu 24.04, x86_64, 4 GB RAM). These are the exact steps used.
+
+`docker-compose.prod.yml` runs five containers. Only Caddy is reachable from outside:
+
+| Service | What it does |
+| --- | --- |
+| `caddy` | Ports 80 and 443. HTTPS with an automatic Let's Encrypt certificate for `ORDERLY_DOMAIN`, then the dashboard |
+| `dashboard` | The web app; `orderly.db` lives on the `orderly-data` volume |
+| `proxy` | The fault proxy, internal only |
+| `hapi` | HAPI FHIR, internal only, capped at `HAPI_MEM_LIMIT` (1.5 GB); the JVM uses 70% of that for its heap |
+| `seed` | Runs once on every start: waits for HAPI, then creates the synthetic patients |
+
+The demo is public, so there is no login. Instead:
+
+- **One run at a time.** A run, Run all, reset or review decision holds a lock; other visitors
+  see "A run is in progress" and the buttons come back when it ends.
+- **Rate limit.** Each visitor address gets at most 10 runs, resets or review decisions a minute
+  (`ORDERLY_RATE_LIMIT`). Caddy passes on the visitor's real address and discards any
+  `X-Forwarded-For` a visitor sends, so it can't be dodged.
+- **Synthetic data only**, as the footer says.
+
+### 1. Prepare the server
+
+Ports 80 and 443 must be open in the cloud firewall. On Google Cloud's Ubuntu image nothing
+else blocks them; on Oracle Cloud, open them in the server's iptables too.
+
+Add a 2 GB swap file, so a memory spike doesn't kill HAPI:
+
+```sh
+sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
+echo "/swapfile none swap sw 0 0" | sudo tee -a /etc/fstab
+```
+
+Install Docker Engine and the compose plugin from Docker's apt repository, plus git:
+
+```sh
+sudo apt-get update && sudo apt-get install -y ca-certificates curl git
+sudo install -m 0755 -d /etc/apt/keyrings
+sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+sudo chmod a+r /etc/apt/keyrings/docker.asc
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo $VERSION_CODENAME) stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list
+sudo apt-get update && sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker ubuntu   # then log out and back in
+```
+
+### 2. Clone with a read-only deploy key
+
+The repository is private. Create a key on the server, which never leaves it:
+
+```sh
+ssh-keygen -t ed25519 -N "" -C "orderly-gcp deploy key (read-only)" -f ~/.ssh/orderly_deploy
+ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts
+ssh-keygen -lf ~/.ssh/known_hosts   # must show GitHub's published SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU
+printf "Host github.com\n  IdentityFile ~/.ssh/orderly_deploy\n  IdentitiesOnly yes\n" >> ~/.ssh/config
+```
+
+Add the public key `~/.ssh/orderly_deploy.pub` to the repository as a deploy key without write
+access. From a machine with the GitHub CLI:
+
+```sh
+gh repo deploy-key add orderly_deploy.pub --repo yogarajalakshmi-s/orderly --title "orderly-gcp server (read-only)"
+```
+
+Then clone on the server:
+
+```sh
+git clone git@github.com:yogarajalakshmi-s/orderly.git ~/orderly
+```
+
+### 3. Configure and start
+
+Create `~/orderly/.env`; `.env.example` lists every setting. `.env` is not committed:
+
+```sh
+cd ~/orderly
+printf '%s\n' ORDERLY_DOMAIN=34-73-41-248.sslip.io HAPI_MEM_LIMIT=1536m DOCKER_PLATFORM=linux/amd64 ORDERLY_RATE_LIMIT=10 > .env
+chmod 600 .env
+docker compose -f docker-compose.prod.yml up -d --build
+```
+
+The first build takes about 2.5 minutes on an e2-medium. HAPI is ready about a minute later. The
+dashboard starts only after the seed job has finished successfully, and Caddy obtains the
+certificate on its own. On an ARM server, set `DOCKER_PLATFORM=linux/arm64`.
+
+### 4. Check it
+
+```sh
+docker compose -f docker-compose.prod.yml ps -a        # seed "Exited (0)", the rest running
+docker compose -f docker-compose.prod.yml logs seed    # Patient/1000 SYN-0001 Sarah Miller ...
+curl -sI https://34-73-41-248.sslip.io/                # 200, with a valid certificate
+curl -s -m 5 http://34.73.41.248:8080/ || echo "HAPI not reachable from outside: good"
+```
+
+Then open the site, click **Run all scenarios** on Run demo, and compare with a local run. The
+naive agent places 2/2/1/2/2 orders, Orderly places 1 everywhere, and the look-alike is sent to a
+person.
+
+### Update to the latest code
+
+```sh
+cd ~/orderly && git pull && docker compose -f docker-compose.prod.yml up -d --build
+```
+
+Run results and the ledger survive an update, because `orderly.db` is on a volume. HAPI's data
+does not; the seed job recreates the patients on every start, and each run resets Sarah
+Miller's record anyway.
 
 ## Architecture
 
