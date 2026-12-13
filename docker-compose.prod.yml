@@ -1,10 +1,11 @@
-# Production: HAPI FHIR, the fault proxy, the dashboard and Caddy, on linux/arm64.
+# Production: HAPI FHIR, the fault proxy, the dashboard and Caddy, on linux/amd64
+# (set DOCKER_PLATFORM=linux/arm64 in .env for an ARM server).
 # Only Caddy is reachable from outside (80/443); HAPI and the proxy have no published ports.
 # Settings come from .env (see .env.example).
 #   docker compose -f docker-compose.prod.yml up -d --build
 
 x-orderly: &orderly
-  platform: linux/arm64
+  platform: ${DOCKER_PLATFORM:-linux/amd64}
   restart: unless-stopped
 
 services:
@@ -17,7 +18,7 @@ services:
       HAPI_FHIR_FHIR_VERSION: R4
       # The JVM sizes its heap from the memory limit below.
       JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=70.0"
-    mem_limit: ${HAPI_MEM_LIMIT:-2g}
+    mem_limit: ${HAPI_MEM_LIMIT:-1536m}
 
   # One-shot, on every `up`: waits for HAPI to answer, then creates the synthetic patients
   # and the 7-day-old look-alike order. Safe to repeat.

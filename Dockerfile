@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1
 # One image, two targets: `dashboard` (the web app; also runs the seed job) and `proxy`
-# (the fault proxy). Built for linux/arm64 by docker-compose.prod.yml.
-#   docker build --platform linux/arm64 --target dashboard -t orderly-dashboard .
-#   docker build --platform linux/arm64 --target proxy -t orderly-proxy .
+# (the fault proxy). Built for linux/amd64 by docker-compose.prod.yml (or linux/arm64).
+#   docker build --platform linux/amd64 --target dashboard -t orderly-dashboard .
+#   docker build --platform linux/amd64 --target proxy -t orderly-proxy .
 
 FROM python:3.12-slim AS base
 COPY --from=ghcr.io/astral-sh/uv:0.13.9 /uv /usr/local/bin/uv
