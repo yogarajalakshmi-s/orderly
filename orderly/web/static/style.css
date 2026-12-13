@@ -79,6 +79,13 @@ a { color: inherit; }
 .stat-caption { color: var(--muted); font-size: 13px; line-height: 1.4; margin-top: 16px; }
 .stat.pending .stat-value { color: #d1d5db; }
 
+/* "Why this exists" on the Overview: one card, the width of the stat-card row. */
+.why { margin-bottom: 24px; }
+.why-title { font-size: 20px; font-weight: 600; letter-spacing: -0.01em; margin: 0 0 18px; }
+.why-columns { display: grid; grid-template-columns: repeat(3, 1fr); gap: 28px; }
+.why-text { font-size: 15px; line-height: 1.5; margin: 8px 0 0; }
+.why-note { color: var(--muted); font-size: 14px; line-height: 1.5; margin: 22px 0 0; padding-top: 18px; border-top: 1px solid var(--grid); }
+
 /* ---- chart -------------------------------------------------------------------- */
 
 .chart-card { padding: 28px 32px 24px; margin-bottom: 64px; }
@@ -230,5 +237,14 @@ select { min-width: 220px; padding-right: 32px; }
   .cards { grid-template-columns: repeat(2, 1fr); }
   .results { grid-template-columns: 1fr; }
   .candidates { grid-template-columns: 1fr; }
+  .why-columns { grid-template-columns: 1fr; gap: 18px; }
   .headline { font-size: 30px; }
+}
+@media (max-width: 560px) {
+  /* Keep the top bar within a phone's width: tighter tabs, and scroll sideways if still too wide. */
+  .container { padding: 0 16px; }
+  .topbar-inner { gap: 10px; }
+  .wordmark { font-size: 17px; }
+  .tabs { gap: 0; overflow-x: auto; scrollbar-width: none; }
+  .tab { white-space: nowrap; font-size: 13px; padding-left: 8px; padding-right: 8px; }
 }

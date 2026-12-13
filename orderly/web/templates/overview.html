@@ -2,8 +2,27 @@
 {% block content %}
 <section class="hero">
   <h1 class="headline">{{ s.headline }}</h1>
-  <p class="subhead">We break the order system on purpose. The correct result is always exactly one order.</p>
+  <p class="subhead">We break the connection on purpose to see what each agent does. The correct result is always exactly one order.</p>
   <p class="source">{{ s.source }}</p>
+</section>
+
+<section class="card why" aria-labelledby="why-title">
+  <h2 class="why-title" id="why-title">Why this exists</h2>
+  <div class="why-columns">
+    <div>
+      <div class="stat-label">The situation</div>
+      <p class="why-text">A surgeon tells an AI assistant: "Order an MRI of Sarah's left knee and let her know." The AI places the order in the clinic's medical records system.</p>
+    </div>
+    <div>
+      <div class="stat-label">What goes wrong</div>
+      <p class="why-text">Sometimes the order is saved but the confirmation never arrives. If the AI tries again, Sarah gets two MRI orders. If it assumes success and it actually failed, she never gets one.</p>
+    </div>
+    <div>
+      <div class="stat-label">What Orderly does</div>
+      <p class="why-text">Before trying again, Orderly checks the records system. Order found: don't repeat it. Not found: safe to retry. Can't tell: a person decides.</p>
+    </div>
+  </div>
+  <p class="why-note">Orderly runs behind the scenes inside AI software, like a seatbelt. Clinic staff only see it in the rare case they're asked to decide (the Review tab). Everything else on this page is a demo of that safety layer, with synthetic patients.</p>
 </section>
 
 <section class="cards">

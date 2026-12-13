@@ -229,3 +229,22 @@ def test_dashboard_works_offline_with_the_vendored_chart_js(web: TestClient, sto
     assert "cdn." not in html and "https://" not in html  # nothing loaded from the internet
     js = web.get("/static/vendor/chart.umd.js")
     assert js.status_code == 200 and "Chart.js v4.4.1" in js.text[:200]
+
+
+def test_overview_explains_why_this_exists_between_headline_and_cards(web: TestClient) -> None:
+    html = web.get("/").text
+    assert "We break the connection on purpose to see what each agent does." in html
+    why = html.index('class="card why"')
+    assert html.index('class="hero"') < why < html.index('class="cards"')
+    for text in [
+        "Why this exists",
+        "The situation",
+        'A surgeon tells an AI assistant: "Order an MRI of Sarah\'s left knee and let her know."',
+        "What goes wrong",
+        "If the AI tries again, Sarah gets two MRI orders.",
+        "What Orderly does",
+        "Order found: don't repeat it. Not found: safe to retry. Can't tell: a person decides.",
+        "Orderly runs behind the scenes inside AI software, like a seatbelt.",
+        "Everything else on this page is a demo of that safety layer, with synthetic patients.",
+    ]:
+        assert text in html, text

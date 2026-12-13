@@ -326,7 +326,7 @@ def test_dashboard_cards_count_the_ledger(proxy_url: str, ledger_path: str) -> N
         "A similar order already exists": 1, "The agent crashed mid-task": 1,
     }
     html = web.get("/").text
-    assert "We break the order system on purpose. The correct result is always exactly one order." in html
+    assert "We break the connection on purpose to see what each agent does. The correct result is always exactly one order." in html
     assert "not built yet" not in html
     actions = web.get("/api/actions").json()["items"]
     assert {"NEEDS_HUMAN", "VERIFIED_PRESENT", "SUCCEEDED"} <= {a["state"] for a in actions}
